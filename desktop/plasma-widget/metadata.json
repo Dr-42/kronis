@@ -1,0 +1,19 @@
+{
+  "KPlugin": {
+    "Authors": [
+      {
+        "Email": "royspandan1@gmail.com",
+        "Name": "Spandan Roy"
+      }
+    ],
+    "Category": "Utilities",
+    "Description": "Kronis Exocortex live block timer, cross-device priority alerts, and 1-tap activity switcher",
+    "Icon": "org.dr42.kronis",
+    "Id": "org.dr42.kronis.widget",
+    "License": "MIT",
+    "Name": "Kronis Exocortex",
+    "Version": "0.1.0"
+  },
+  "KPackageStructure": "Plasma/Applet",
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

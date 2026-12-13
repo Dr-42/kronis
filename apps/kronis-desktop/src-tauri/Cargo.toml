@@ -1,0 +1,36 @@
+[package]
+name = "kronis-desktop"
+version = "0.1.0"
+description = "Kronis Exocortex Desktop & Mobile Client"
+authors = ["Spandan Roy <royspandan1@gmail.com>"]
+edition = "2024"
+default-run = "kronis-desktop"
+
+[lib]
+name = "kronis_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+kronis-ai = { path = "../../../crates/kronis-ai" }
+kronis-core = { path = "../../../crates/kronis-core" }
+kronis-sync = { path = "../../../crates/kronis-sync" }
+kronis-telemetry-hub = { path = "../../../crates/kronis-telemetry-hub" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"

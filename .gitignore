@@ -1,2 +1,29 @@
+# Rust / Cargo
 /target
+/result
+Cargo.lock
+
+# Node / Tauri / Vite
+node_modules/
+dist/
+apps/*/dist/
+apps/*/src-tauri/target/
+apps/*/src-tauri/gen/schemas/
+
+# Android / Gradle
+android/.gradle
+android/build
+android/watch-probe/build
+android/local.properties
+*.apk
+*.aab
+
+# Local secrets & runtime state
 .env
+node.key
+*.db
+*.db-shm
+*.db-wal
+telemetry/
+clusters.jsonl
+.cache/

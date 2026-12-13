@@ -1,0 +1,756 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use kronis_core::{types::now_ms, CrrChange, KronisDb};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify, RwLock};
+use uuid::Uuid;
+
+use crate::error::{Result, SyncError};
+use crate::identity::{parse_signature_hex, parse_verifying_key_hex, pubkey_hex};
+use crate::space::{authorize_peer_for_space, CapabilityRole, Space, SpaceCapability};
+
+pub const MAX_SYNC_FRAME_BYTES: usize = 67_108_864; // 64 MiB
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SyncMsg {
+    Challenge {
+        nonce: String,
+    },
+    ChallengeResponse {
+        nonce: String,
+        signature: String,
+        verifying_key: String,
+    },
+    SyncRequest {
+        space: String,
+        since_db_version: i64,
+        peer_pubkey: String,
+    },
+    SyncPush {
+        space: String,
+        since_db_version: i64,
+        peer_pubkey: String,
+        changes: Vec<CrrChange>,
+    },
+    SyncChanges {
+        changes: Vec<CrrChange>,
+        max_db_version: i64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct SpaceRegistration {
+    pub space: Space,
+    pub capabilities: Vec<SpaceCapability>,
+    pub db: Option<Arc<Mutex<KronisDb>>>,
+}
+
+#[derive(Clone)]
+pub struct SyncServerState {
+    pub signing_key: Arc<SigningKey>,
+    pub db: Arc<Mutex<KronisDb>>,
+    pub spaces: Arc<RwLock<HashMap<String, SpaceRegistration>>>,
+    pub notify: Arc<Notify>,
+}
+
+impl SyncServerState {
+    pub fn new(signing_key: Arc<SigningKey>, db: Arc<Mutex<KronisDb>>) -> Self {
+        Self {
+            signing_key,
+            db,
+            spaces: Arc::new(RwLock::new(HashMap::new())),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub async fn register_space(
+        &self,
+        space: Space,
+        capabilities: Vec<SpaceCapability>,
+        space_db: Option<Arc<Mutex<KronisDb>>>,
+    ) {
+        let mut guard = self.spaces.write().await;
+        guard.insert(
+            space.id.clone(),
+            SpaceRegistration {
+                space,
+                capabilities,
+                db: space_db,
+            },
+        );
+    }
+
+    pub async fn grant_capability(&self, capability: SpaceCapability) -> bool {
+        let mut guard = self.spaces.write().await;
+        if let Some(reg) = guard.get_mut(&capability.space_id) {
+            reg.capabilities.push(capability);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPullResult {
+    pub applied_changes: usize,
+    pub max_db_version: i64,
+    pub peer_pubkey: String,
+}
+
+/// Writes a length-prefixed (`[4-byte BE u32 len][UTF-8 JSON]`) `SyncMsg` frame.
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, msg: &SyncMsg) -> Result<()> {
+    let payload = serde_json::to_vec(msg)?;
+    if payload.is_empty() || payload.len() > MAX_SYNC_FRAME_BYTES {
+        return Err(SyncError::Protocol(format!(
+            "outbound frame size {} exceeds limit",
+            payload.len()
+        )));
+    }
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| SyncError::Protocol("outbound frame exceeds u32 length".into()))?;
+    writer.write_all(&len_u32.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads a length-prefixed (`[4-byte BE u32 len][UTF-8 JSON]`) `SyncMsg` frame using `read_exact`.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SyncMsg> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_SYNC_FRAME_BYTES {
+        return Err(SyncError::Protocol(format!("invalid frame length: {len}")));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    let msg: SyncMsg = serde_json::from_slice(&buf)?;
+    Ok(msg)
+}
+
+fn verify_challenge_response(
+    expected_nonce: &str,
+    nonce: &str,
+    signature_hex: &str,
+    verifying_key_hex: &str,
+) -> Result<String> {
+    if nonce != expected_nonce {
+        return Err(SyncError::Crypto("challenge nonce mismatch".into()));
+    }
+    let vk = parse_verifying_key_hex(verifying_key_hex)?;
+    let sig = parse_signature_hex(signature_hex)?;
+    vk.verify(expected_nonce.as_bytes(), &sig)
+        .map_err(|e| SyncError::Crypto(format!("challenge signature failed: {e}")))?;
+    Ok(verifying_key_hex.to_string())
+}
+
+fn sign_challenge(signing_key: &SigningKey, nonce: &str) -> SyncMsg {
+    let sig: Signature = signing_key.sign(nonce.as_bytes());
+    SyncMsg::ChallengeResponse {
+        nonce: nonce.to_string(),
+        signature: hex::encode(sig.to_bytes()),
+        verifying_key: pubkey_hex(&signing_key.verifying_key()),
+    }
+}
+
+pub async fn handle_sync_connection(
+    mut stream: TcpStream,
+    state: &SyncServerState,
+) -> Result<()> {
+    // Step 1: Respond to client's challenge so client authenticates this server.
+    let first = read_frame(&mut stream).await?;
+    let client_nonce = match first {
+        SyncMsg::Challenge { nonce } if !nonce.is_empty() && nonce.len() <= 128 => nonce,
+        SyncMsg::Challenge { .. } => {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: "invalid Challenge nonce length".to_string(),
+                },
+            )
+            .await;
+            return Err(SyncError::Protocol("invalid Challenge nonce length".into()));
+        }
+        _ => {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: "expected Challenge".to_string(),
+                },
+            )
+            .await;
+            return Err(SyncError::Protocol("expected Challenge".into()));
+        }
+    };
+    let server_resp = sign_challenge(&state.signing_key, &client_nonce);
+    write_frame(&mut stream, &server_resp).await?;
+
+    // Step 2: Challenge the client to verify its Ed25519 identity.
+    let server_nonce = Uuid::new_v4().to_string();
+    write_frame(
+        &mut stream,
+        &SyncMsg::Challenge {
+            nonce: server_nonce.clone(),
+        },
+    )
+    .await?;
+
+    let client_resp = read_frame(&mut stream).await?;
+    let authed_peer_pubkey = match client_resp {
+        SyncMsg::ChallengeResponse {
+            nonce,
+            signature,
+            verifying_key,
+        } => match verify_challenge_response(&server_nonce, &nonce, &signature, &verifying_key) {
+            Ok(pk) => pk,
+            Err(err) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &SyncMsg::Error {
+                        message: format!("authentication failed: {err}"),
+                    },
+                )
+                .await;
+                return Err(err);
+            }
+        },
+        _ => {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: "expected ChallengeResponse".to_string(),
+                },
+            )
+            .await;
+            return Err(SyncError::Protocol("expected ChallengeResponse".into()));
+        }
+    };
+
+    // Step 3: Receive SyncRequest / SyncPush and enforce Space authorization.
+    let req = read_frame(&mut stream).await?;
+    let (space_id, since_db_version, peer_pubkey, incoming_changes) = match req {
+        SyncMsg::SyncRequest {
+            space,
+            since_db_version,
+            peer_pubkey,
+        } => (space, since_db_version, peer_pubkey, None),
+        SyncMsg::SyncPush {
+            space,
+            since_db_version,
+            peer_pubkey,
+            changes,
+        } => (space, since_db_version, peer_pubkey, Some(changes)),
+        _ => {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: "expected SyncRequest or SyncPush".to_string(),
+                },
+            )
+            .await;
+            return Err(SyncError::Protocol(
+                "expected SyncRequest or SyncPush".into(),
+            ));
+        }
+    };
+
+    if peer_pubkey != authed_peer_pubkey {
+        let _ = write_frame(
+            &mut stream,
+            &SyncMsg::Error {
+                message: "peer_pubkey does not match authenticated key".to_string(),
+            },
+        )
+        .await;
+        return Err(SyncError::Unauthorized(
+            "peer_pubkey mismatch against authenticated session".into(),
+        ));
+    }
+
+    let is_write = incoming_changes.is_some();
+    let target_db = {
+        let spaces_guard = state.spaces.read().await;
+        let Some(reg) = spaces_guard.get(&space_id) else {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: format!("unknown space: {space_id}"),
+                },
+            )
+            .await;
+            return Err(SyncError::Unauthorized(format!("unknown space: {space_id}")));
+        };
+
+        let matching_cap = reg
+            .capabilities
+            .iter()
+            .find(|c| c.grantee_pubkey_hex == peer_pubkey && c.space_id == space_id);
+
+        if let Err(err) =
+            authorize_peer_for_space(&reg.space, &peer_pubkey, matching_cap, now_ms())
+        {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+            return Err(err);
+        }
+
+        if is_write
+            && reg.space.owner_pubkey_hex != peer_pubkey
+            && !reg.space.member_pubkeys.iter().any(|k| k == &peer_pubkey)
+            && matching_cap.map(|c| c.role == CapabilityRole::ReadOnly).unwrap_or(false)
+        {
+            let msg = format!("peer {peer_pubkey} has read-only access to {}", reg.space.id);
+            let _ = write_frame(&mut stream, &SyncMsg::Error { message: msg.clone() }).await;
+            return Err(SyncError::Unauthorized(msg));
+        }
+
+        reg.db.clone().unwrap_or_else(|| state.db.clone())
+    };
+
+    let (changes, server_applied) = {
+        let mut db = target_db.lock().await;
+        let applied = match incoming_changes {
+            Some(ref inc) if !inc.is_empty() => db.apply_crr_changes(inc)?,
+            _ => 0,
+        };
+        let out = db.extract_crr_changes(since_db_version)?;
+        (out, applied)
+    };
+    if server_applied > 0 {
+        state.notify.notify_one();
+    }
+    let max_db_version = changes
+        .iter()
+        .map(|c| c.db_version)
+        .max()
+        .unwrap_or(since_db_version);
+
+    write_frame(
+        &mut stream,
+        &SyncMsg::SyncChanges {
+            changes,
+            max_db_version,
+        },
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Runs the length-framed authenticated CRR sync server loop.
+pub async fn serve_sync(listener: TcpListener, state: SyncServerState) -> Result<()> {
+    loop {
+        let (stream, _addr) = listener.accept().await?;
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                handle_sync_connection(stream, &st),
+            )
+            .await;
+        });
+    }
+}
+
+async fn client_authenticate(
+    stream: &mut TcpStream,
+    signing_key: &SigningKey,
+    expected_peer_pubkey: Option<&str>,
+) -> Result<String> {
+    let client_nonce = Uuid::new_v4().to_string();
+    write_frame(
+        stream,
+        &SyncMsg::Challenge {
+            nonce: client_nonce.clone(),
+        },
+    )
+    .await?;
+
+    let peer_pubkey = match read_frame(stream).await? {
+        SyncMsg::ChallengeResponse {
+            nonce,
+            signature,
+            verifying_key,
+        } => {
+            let pk =
+                verify_challenge_response(&client_nonce, &nonce, &signature, &verifying_key)?;
+            if let Some(expected) = expected_peer_pubkey
+                && pk != expected {
+                    return Err(SyncError::Unauthorized(
+                        "server verifying key did not match expected peer".into(),
+                    ));
+                }
+            pk
+        }
+        SyncMsg::Error { message } => return Err(SyncError::Unauthorized(message)),
+        _ => {
+            return Err(SyncError::Protocol(
+                "expected server ChallengeResponse".into(),
+            ))
+        }
+    };
+
+    let server_nonce = match read_frame(stream).await? {
+        SyncMsg::Challenge { nonce } => nonce,
+        SyncMsg::Error { message } => return Err(SyncError::Unauthorized(message)),
+        _ => return Err(SyncError::Protocol("expected server Challenge".into())),
+    };
+    let my_resp = sign_challenge(signing_key, &server_nonce);
+    write_frame(stream, &my_resp).await?;
+
+    Ok(peer_pubkey)
+}
+
+async fn finish_client_pull(
+    stream: &mut TcpStream,
+    db: &mut KronisDb,
+    peer_pubkey: String,
+) -> Result<SyncPullResult> {
+    match read_frame(stream).await? {
+        SyncMsg::SyncChanges {
+            changes,
+            max_db_version,
+        } => {
+            let applied_changes = if changes.is_empty() {
+                0
+            } else {
+                db.apply_crr_changes(&changes)?
+            };
+            Ok(SyncPullResult {
+                applied_changes,
+                max_db_version,
+                peer_pubkey,
+            })
+        }
+        SyncMsg::Error { message } => Err(SyncError::Unauthorized(message)),
+        _ => Err(SyncError::Protocol("expected SyncChanges".into())),
+    }
+}
+
+/// Connects to a peer, performs mutual Ed25519 challenge-response authentication,
+/// requests `cr-sqlite` changes for `space` since `since_db_version`, and applies them locally.
+pub async fn pull_from_peer(
+    addr: SocketAddr,
+    space: &str,
+    since_db_version: i64,
+    signing_key: &SigningKey,
+    db: &mut KronisDb,
+    expected_peer_pubkey: Option<&str>,
+) -> Result<SyncPullResult> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let peer_pubkey = client_authenticate(&mut stream, signing_key, expected_peer_pubkey).await?;
+
+    let my_pubkey = pubkey_hex(&signing_key.verifying_key());
+    write_frame(
+        &mut stream,
+        &SyncMsg::SyncRequest {
+            space: space.to_string(),
+            since_db_version,
+            peer_pubkey: my_pubkey,
+        },
+    )
+    .await?;
+
+    finish_client_pull(&mut stream, db, peer_pubkey).await
+}
+
+async fn send_push_over_network(
+    addr: SocketAddr,
+    space: &str,
+    since_db_version: i64,
+    signing_key: &SigningKey,
+    local_changes: Vec<CrrChange>,
+    expected_peer_pubkey: Option<&str>,
+) -> Result<(String, Vec<CrrChange>, i64)> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let peer_pubkey = client_authenticate(&mut stream, signing_key, expected_peer_pubkey).await?;
+
+    let my_pubkey = pubkey_hex(&signing_key.verifying_key());
+    write_frame(
+        &mut stream,
+        &SyncMsg::SyncPush {
+            space: space.to_string(),
+            since_db_version,
+            peer_pubkey: my_pubkey,
+            changes: local_changes,
+        },
+    )
+    .await?;
+
+    match read_frame(&mut stream).await? {
+        SyncMsg::SyncChanges {
+            changes,
+            max_db_version,
+        } => Ok((peer_pubkey, changes, max_db_version)),
+        SyncMsg::Error { message } => Err(SyncError::Unauthorized(message)),
+        _ => Err(SyncError::Protocol("expected SyncChanges".into())),
+    }
+}
+
+/// Pushes local CRR deltas and pulls peer deltas over a single authenticated connection.
+pub async fn sync_bidirectional(
+    addr: SocketAddr,
+    space: &str,
+    since_db_version: i64,
+    signing_key: &SigningKey,
+    db: &mut KronisDb,
+    expected_peer_pubkey: Option<&str>,
+) -> Result<SyncPullResult> {
+    let local_changes = db.extract_crr_changes(0)?;
+    let (peer_pubkey, changes, max_db_version) = send_push_over_network(
+        addr,
+        space,
+        since_db_version,
+        signing_key,
+        local_changes,
+        expected_peer_pubkey,
+    )
+    .await?;
+
+    let applied_changes = if changes.is_empty() {
+        0
+    } else {
+        db.apply_crr_changes(&changes)?
+    };
+    Ok(SyncPullResult {
+        applied_changes,
+        max_db_version,
+        peer_pubkey,
+    })
+}
+
+/// Deadlock-free bidirectional sync for shared async `KronisDb` handles:
+/// never holds the DB mutex across network I/O.
+pub async fn sync_bidirectional_shared(
+    addr: SocketAddr,
+    space: &str,
+    since_db_version: i64,
+    signing_key: &SigningKey,
+    db: &Arc<Mutex<KronisDb>>,
+    expected_peer_pubkey: Option<&str>,
+) -> Result<SyncPullResult> {
+    let local_changes = {
+        let guard = db.lock().await;
+        guard.extract_crr_changes(0)?
+    };
+    let (peer_pubkey, changes, max_db_version) = send_push_over_network(
+        addr,
+        space,
+        since_db_version,
+        signing_key,
+        local_changes,
+        expected_peer_pubkey,
+    )
+    .await?;
+
+    let applied_changes = if changes.is_empty() {
+        0
+    } else {
+        let mut guard = db.lock().await;
+        guard.apply_crr_changes(&changes)?
+    };
+    Ok(SyncPullResult {
+        applied_changes,
+        max_db_version,
+        peer_pubkey,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::generate_signing_key;
+    use crate::space::{CapabilityRole, SpaceKind};
+    use kronis_core::types::new_uuid_v7;
+    use kronis_core::Node;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn large_payload_roundtrips_over_length_framed_stream() {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let big_changes: Vec<CrrChange> = (0..500)
+            .map(|i| CrrChange {
+                table: "nodes".to_string(),
+                pk: vec![1, 2, 3, 4],
+                cid: "payload".to_string(),
+                val: Some(json!({"idx": i, "blob": "x".repeat(256)})),
+                col_version: 1,
+                db_version: i + 1,
+                site_id: vec![9; 16],
+                cl: 1,
+                seq: i,
+            })
+            .collect();
+        let msg = SyncMsg::SyncChanges {
+            changes: big_changes.clone(),
+            max_db_version: 500,
+        };
+        let encoded_len = serde_json::to_vec(&msg).expect("encode").len();
+        assert!(encoded_len > 65_536, "must exceed legacy 64 KiB buffer");
+
+        let writer = tokio::spawn(async move {
+            write_frame(&mut client, &msg).await.expect("write frame");
+        });
+        let received = read_frame(&mut server).await.expect("read frame");
+        writer.await.expect("writer join");
+
+        match received {
+            SyncMsg::SyncChanges {
+                changes,
+                max_db_version,
+            } => {
+                assert_eq!(changes.len(), 500);
+                assert_eq!(max_db_version, 500);
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_kronis_dbs_sync_crr_deltas_and_reject_unauthorized_private_peer() {
+        let owner_key = Arc::new(generate_signing_key());
+        let owner_pk = pubkey_hex(&owner_key.verifying_key());
+        let device2_key = generate_signing_key();
+        let device2_pk = pubkey_hex(&device2_key.verifying_key());
+        let intruder_key = generate_signing_key();
+
+        let db_a = KronisDb::open_in_memory().expect("open A");
+        assert!(
+            db_a.is_crsqlite_loaded(),
+            "crsqlite extension must load for integration test"
+        );
+        let mut db_b = KronisDb::open_in_memory().expect("open B");
+        let mut db_intruder = KronisDb::open_in_memory().expect("open intruder");
+
+        let node_id = new_uuid_v7();
+        let node = Node {
+            id: node_id.clone(),
+            kind: "pathology.case".to_string(),
+            space: "private".to_string(),
+            owner: "dr42".to_string(),
+            created_at: 10_000,
+            updated_at: 10_000,
+            deleted: false,
+            payload: json!({"title": "Papillary thyroid carcinoma", "exam_relevance": 5}),
+        };
+        db_a.upsert_node(&node).expect("upsert on A");
+
+        let state = SyncServerState::new(owner_key.clone(), Arc::new(Mutex::new(db_a)));
+        let cap = SpaceCapability::issue(
+            "private",
+            &owner_key,
+            &device2_pk,
+            CapabilityRole::ReadWrite,
+            9_000,
+            None,
+        );
+        state
+            .register_space(
+                Space {
+                    id: "private".to_string(),
+                    name: "Private".to_string(),
+                    kind: SpaceKind::Private,
+                    owner_user_hash: "dr42".to_string(),
+                    owner_pubkey_hex: owner_pk.clone(),
+                    member_pubkeys: vec![],
+                },
+                vec![cap],
+                None,
+            )
+            .await;
+
+        let server_db = state.db.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = serve_sync(listener, state).await;
+        });
+
+        // Unauthorized peer is rejected for private space
+        let err = pull_from_peer(addr, "private", 0, &intruder_key, &mut db_intruder, None)
+            .await
+            .expect_err("intruder must be rejected");
+        assert!(matches!(err, SyncError::Unauthorized(_)), "got {err:?}");
+        assert!(db_intruder.get_node(&node_id).expect("query").is_none());
+
+        // Authorized peer syncs CRR deltas successfully
+        let res = pull_from_peer(
+            addr,
+            "private",
+            0,
+            &device2_key,
+            &mut db_b,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("authorized sync");
+        assert!(res.applied_changes > 0);
+        assert!(res.max_db_version > 0);
+
+        let synced = db_b.get_node(&node_id).expect("get on B").expect("synced");
+        assert_eq!(synced.payload["title"], "Papillary thyroid carcinoma");
+
+        // Incremental pull since max_db_version yields 0 new changes
+        let res2 = pull_from_peer(
+            addr,
+            "private",
+            res.max_db_version,
+            &device2_key,
+            &mut db_b,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("incremental sync");
+        assert_eq!(res2.applied_changes, 0);
+
+        // Bidirectional sync pushes B's own node to A while pulling nothing new
+        let mut local_on_b = Node {
+            id: new_uuid_v7(),
+            kind: "Observation".to_string(),
+            space: "private".to_string(),
+            owner: "dr42".to_string(),
+            created_at: 2_000,
+            updated_at: 2_000,
+            deleted: false,
+            payload: serde_json::json!({ "body": "Slide deck B" }),
+        };
+        local_on_b.updated_at = 2_001;
+        db_b.upsert_node(&local_on_b).expect("insert on B");
+
+        let res3 = sync_bidirectional(
+            addr,
+            "private",
+            res.max_db_version,
+            &device2_key,
+            &mut db_b,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("bidirectional sync");
+        let _ = res3;
+        let mirrored_on_a = server_db
+            .lock()
+            .await
+            .get_node(&local_on_b.id)
+            .expect("get on A");
+        assert!(mirrored_on_a.is_some());
+        assert_eq!(mirrored_on_a.unwrap().payload["body"], "Slide deck B");
+
+        server_handle.abort();
+    }
+}

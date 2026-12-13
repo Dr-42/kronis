@@ -1,0 +1,44 @@
+KRONIS SENSOR PROBE | model=OPWWE234 | sdk=34 | total=43
+[01] type=1 (android.sensor.accelerometer) | name=G_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=80000 | fifoMax=950 | power=0.195mA | res=0.00119 | maxRange=9999.999
+[02] type=2 (android.sensor.magnetic_field) | name=Mag_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=80000 | fifoMax=40960 | power=0.195mA | res=0.00119 | maxRange=9999.999
+[03] type=3 (android.sensor.orientation) | name=O_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=200000 | fifoMax=40960 | power=0.195mA | res=0.00391 | maxRange=360.000
+[04] type=4 (android.sensor.gyroscope) | name=Gyro_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=80000 | fifoMax=40960 | power=0.195mA | res=0.00119 | maxRange=9999.999
+[05] type=5 (android.sensor.light) | name=Light_Sensor | vendor=OPPO | minDelayUs=100000 | maxDelayUs=1680000 | fifoMax=10240 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[06] type=6 (android.sensor.pressure) | name=Press_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[07] type=9 (android.sensor.gravity) | name=Gravity_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=200000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=1000.000
+[08] type=10 (android.sensor.linear_acceleration) | name=LiAcc_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=200000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=1000.000
+[09] type=11 (android.sensor.rotation_vector) | name=RV_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=200000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=1.000
+[10] type=14 (android.sensor.magnetic_field_uncalibrated) | name=Magnetic_Uncalibed | vendor=OPPO | minDelayUs=10000 | maxDelayUs=200000 | fifoMax=0 | power=0.195mA | res=0.01193 | maxRange=100000.008
+[11] type=17 (android.sensor.significant_motion) | name=Significant_motion | vendor=OPPO | minDelayUs=-1 | maxDelayUs=0 | fifoMax=0 | power=0.195mA | res=1.00000 | maxRange=10000.000
+[12] type=18 (android.sensor.step_detector) | name=Step_detector | vendor=OPPO | minDelayUs=0 | maxDelayUs=0 | fifoMax=0 | power=0.195mA | res=1.00000 | maxRange=1000.000
+[13] type=19 (android.sensor.step_counter) | name=Step_Sensor | vendor=OPPO | minDelayUs=20000 | maxDelayUs=1000000 | fifoMax=0 | power=0.195mA | res=1.00000 | maxRange=10000.000
+[14] type=21 (android.sensor.heart_rate) | name=HEART_RATE | vendor=OPPO | minDelayUs=1000000 | maxDelayUs=5000000 | fifoMax=40960 | power=0.195mA | res=1.00000 | maxRange=1000.000
+[15] type=26 (android.sensor.wrist_tilt_gesture) | name=Wrist_Tilt | vendor=OPPO | minDelayUs=20000 | maxDelayUs=1000000 | fifoMax=0 | power=0.195mA | res=1.00000 | maxRange=10000.000
+[16] type=34 (android.sensor.low_latency_offbody_detect) | name=LLOB | vendor=OPPO | minDelayUs=100000 | maxDelayUs=200000 | fifoMax=0 | power=0.195mA | res=1.00000 | maxRange=1000.000
+[17] type=65572 (com.google.wear.sensor.ppg) | name=PPG_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=100000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=1000.000
+[18] type=69632 (com.google.wear.sensor.ppg_hrm) | name=PPG_HRM | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[19] type=69633 (com.google.wear.sensor.ppg_spo) | name=PPG_SPO | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[20] type=69634 (com.google.wear.sensor.ppg_wear) | name=PPG_WEAR | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[21] type=69635 (com.google.wear.sensor.capsensor_poll) | name=CapSensor_POLL | vendor=OPPO | minDelayUs=10000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[22] type=69636 (android.sensor.ecg) | name=ECG_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=100000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=1000.000
+[23] type=69637 (android.sensor.capsensor) | name=Cap_Sensor | vendor=OPPO | minDelayUs=10000 | maxDelayUs=100000 | fifoMax=0 | power=0.195mA | res=0.00000 | maxRange=100000.000
+[24] type=69801 (com.google.wear.sensor.PPG_RAW_G0) | name=PPG_RAW_G0 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[25] type=69802 (com.google.wear.sensor.PPG_RAW_R0) | name=PPG_RAW_R0 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[26] type=69803 (com.google.wear.sensor.PPG_RAW_IR0) | name=PPG_RAW_IR0 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[27] type=69804 (com.google.wear.sensor.PPG_RAW_R1) | name=PPG_RAW_R1 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[28] type=69805 (com.google.wear.sensor.PPG_RAW_IR1) | name=PPG_RAW_IR1 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[29] type=69806 (com.google.wear.sensor.PPG_RAW_R2) | name=PPG_RAW_R2 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[30] type=69807 (com.google.wear.sensor.PPG_RAW_IR2) | name=PPG_RAW_IR2 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[31] type=69808 (com.google.wear.sensor.PPG_RAW_R3) | name=PPG_RAW_R3 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[32] type=69809 (com.google.wear.sensor.PPG_RAW_IR3) | name=PPG_RAW_IR3 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[33] type=69810 (com.google.wear.sensor.PPG_RAW_R4) | name=PPG_RAW_R4 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[34] type=69811 (com.google.wear.sensor.PPG_RAW_IR4) | name=PPG_RAW_IR4 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[35] type=69812 (com.google.wear.sensor.ECG_RAW_PRO) | name=ECG_RAW_PRO | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[36] type=69813 (com.google.wear.sensor.gps_main) | name=GPS_MAIN | vendor=OPPO | minDelayUs=100 | maxDelayUs=30000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[37] type=69814 (com.google.wear.sensor.PPG_RAW_G1) | name=PPG_RAW_G1 | vendor=OPPO | minDelayUs=2000 | maxDelayUs=1000000 | fifoMax=40960 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[38] type=69815 (com.google.wear.sensor.w_temperature) | name=WRIST_TEMPERATURE | vendor=OPPO | minDelayUs=10000 | maxDelayUs=200000 | fifoMax=10240 | power=0.195mA | res=0.00000 | maxRange=10000.000
+[39] type=69816 (com.google.wear.sensor.cust_acc) | name=CUST_ACC | vendor=OPPO | minDelayUs=10000 | maxDelayUs=80000 | fifoMax=950 | power=0.195mA | res=0.00119 | maxRange=10000.000
+[40] type=69817 (com.google.wear.sensor.cust_gyro) | name=CUST_GYRO | vendor=OPPO | minDelayUs=10000 | maxDelayUs=80000 | fifoMax=950 | power=0.195mA | res=0.00119 | maxRange=10000.000
+[41] type=69818 (com.google.wear.sensor.status) | name=STATUS | vendor=OPPO | minDelayUs=100000 | maxDelayUs=200000 | fifoMax=0 | power=0.195mA | res=1.00000 | maxRange=1000.000
+[42] type=15 (android.sensor.game_rotation_vector) | name=Game Rotation Vector Sensor | vendor=AOSP | minDelayUs=10000 | maxDelayUs=0 | fifoMax=0 | power=0.585mA | res=0.00000 | maxRange=1.000
+[43] type=20 (android.sensor.geomagnetic_rotation_vector) | name=GeoMag Rotation Vector Sensor | vendor=AOSP | minDelayUs=10000 | maxDelayUs=0 | fifoMax=0 | power=0.585mA | res=0.00000 | maxRange=1.000

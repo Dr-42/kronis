@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">"Kronis"</string>
+    <string name="main_activity_title">"Kronis"</string>
+    <string name="kronis_widget_description">"Live Kronis block timer, zone telemetry, AI switch alerts, and 1-tap activity controls."</string>
+</resources>

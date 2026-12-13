@@ -1,0 +1,15 @@
+[package]
+name = "kronis-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+kronis-ai = { path = "../kronis-ai" }
+kronis-core = { path = "../kronis-core" }
+kronis-sync = { path = "../kronis-sync" }
+kronis-telemetry-hub = { path = "../kronis-telemetry-hub" }
+serde_json.workspace = true
+tokio.workspace = true

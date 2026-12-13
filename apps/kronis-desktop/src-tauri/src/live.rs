@@ -1,0 +1,2266 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use chrono::{Local, TimeZone, Timelike};
+use ed25519_dalek::SigningKey;
+use kronis_ai::{
+    cluster_windows, extract_windows, fuse_top, infer_motion_pattern, ContextSignals,
+    DecisionScorer, FeedbackRecord, TelemetryEvent as AiEvent, WindowConfig,
+};
+use kronis_core::{
+    fitness::{haversine_meters, is_valid_coord, is_workout_activity},
+    types::{new_uuid_v7, now_ms},
+    ActivityTypePayload, DevicePresencePayload, InferenceBand, InferencePayload, KronisDb,
+    MicroLabelPayload, Node, RoutePoint,
+};
+use kronis_sync::{
+    pubkey_hex, serve_sync, sync_bidirectional_shared, Space, SpaceKind, SyncServerState,
+};
+use kronis_telemetry_hub::{
+    clear_pending_alert, handle_connection, write_hub_hint, write_pending_alert, HubGpsHint,
+    PendingBlockAlert, TelemetryBatch, TelemetryEvent as HubEvent,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tauri::{AppHandle, Emitter};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, Notify},
+};
+
+use crate::{
+    commands::{human_activity_label, resolve_inference_in_db},
+    theme::{load_mesh_config_file, load_settings_file, save_settings_file, StaticSafeZone},
+};
+
+const ROLLING_WINDOW_CAP: usize = 6_000;
+const INFERENCE_DEDUP_MS: i64 = 60_000;
+const PRESENCE_WRITE_THROTTLE_MS: i64 = 8_000;
+const PRIORITY_GRACE_MS: i64 = 8_000;
+const AUTO_SYNC_INTERVAL_MS: i64 = 4_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetActiveBlock {
+    pub id: String,
+    pub activity_type: String,
+    pub title: String,
+    pub color_hex: String,
+    pub start_ms: i64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetQuickLabel {
+    pub name: String,
+    pub label: String,
+    pub color_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetArcSegment {
+    pub activity_type: String,
+    pub title: String,
+    pub color_hex: String,
+    pub start_ms: i64,
+    pub end_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetGraphSlice {
+    pub activity_type: String,
+    pub label: String,
+    pub color_hex: String,
+    pub duration_ms: i64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetDaySegment {
+    pub activity_type: String,
+    pub color_hex: String,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetDayBar {
+    pub day_label: String,
+    pub total_ms: i64,
+    pub segments: Vec<WidgetDaySegment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetStatusResponse {
+    pub online: bool,
+    pub now_ms: i64,
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: String,
+    pub location_zone: String,
+    pub active_block: Option<WidgetActiveBlock>,
+    pub pending_alert: Option<BlockAlertDto>,
+    pub priority_device_name: Option<String>,
+    pub latest_hr_bpm: Option<f64>,
+    pub latest_battery_pct: Option<f64>,
+    pub latest_motion_pattern: Option<String>,
+    pub total_events: u64,
+    pub quick_labels: Vec<WidgetQuickLabel>,
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub sunrise_frac: f64,
+    pub sunset_frac: f64,
+    pub arc_blocks: Vec<WidgetArcSegment>,
+    pub graph_breakdown: Vec<WidgetGraphSlice>,
+    pub graph_days: Vec<WidgetDayBar>,
+    pub daily_steps: u64,
+    pub daily_kcal: f64,
+    pub workout_active: bool,
+    pub gps_tracking_enabled: bool,
+    pub phone_gps_active: bool,
+    pub gps_suppressed: bool,
+    pub static_zone: Option<String>,
+    pub static_zones: Vec<StaticSafeZone>,
+}
+
+const WIDGET_HTTP_ADDR: &str = "127.0.0.1:11214";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DevicePresenceDto {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: String,
+    pub last_active_ms: i64,
+    pub is_self: bool,
+    pub is_priority: bool,
+    pub sync_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BlockAlertDto {
+    pub inference_id: String,
+    pub label: String,
+    pub title: String,
+    pub from_label: Option<String>,
+    pub confidence: f32,
+    pub band: String,
+    pub evidence: Vec<String>,
+    pub priority_device_id: Option<String>,
+    pub priority_device_name: Option<String>,
+    pub priority_device_kind: Option<String>,
+    pub priority_last_active_ms: Option<i64>,
+    pub is_this_device_priority: bool,
+    pub created_at_ms: i64,
+    pub first_seen_local_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveTelemetryDto {
+    pub hub_running: bool,
+    pub hub_addr: String,
+    pub hub_error: Option<String>,
+    pub sync_running: bool,
+    pub sync_addr: String,
+    pub sync_error: Option<String>,
+    pub total_batches: u64,
+    pub total_events: u64,
+    pub last_batch_ms: Option<i64>,
+    pub last_device_id: Option<String>,
+    pub latest_hr_bpm: Option<f64>,
+    pub latest_steps: Option<f64>,
+    pub latest_battery_pct: Option<f64>,
+    pub latest_worn: Option<bool>,
+    pub latest_motion_pattern: Option<String>,
+    pub latest_windows_count: usize,
+    pub latest_clusters_count: usize,
+    pub context_zone: String,
+    pub context_app: Option<String>,
+    pub screen_locked: bool,
+    pub digital_absent: bool,
+    pub last_inference_label: Option<String>,
+    pub last_inference_band: Option<String>,
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: String,
+    pub priority_device_id: Option<String>,
+    pub priority_device_name: Option<String>,
+    pub pending_alert: Option<BlockAlertDto>,
+    pub devices: Vec<DevicePresenceDto>,
+}
+
+pub struct LiveRuntime {
+    pub data_dir: PathBuf,
+    pub db: Arc<Mutex<KronisDb>>,
+    pub owner: Arc<Mutex<String>>,
+    pub space: Arc<Mutex<String>>,
+    pub signing_key: Arc<SigningKey>,
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: String,
+    pub status: Arc<Mutex<LiveTelemetryDto>>,
+    pub wake_notify: Arc<Notify>,
+    pub sync_state: Arc<Mutex<Option<SyncServerState>>>,
+    file_offsets: Mutex<HashMap<PathBuf, u64>>,
+    rolling_events: Mutex<VecDeque<AiEvent>>,
+    last_inference_by_label: Mutex<HashMap<String, i64>>,
+    presence_last_write_ms: Mutex<HashMap<String, i64>>,
+    alert_first_seen_ms: Mutex<HashMap<String, i64>>,
+    alert_notified_os: Mutex<HashSet<String>>,
+    last_peer_sync_ms: Mutex<i64>,
+    last_phone_gps_ms: Mutex<i64>,
+    last_known_coord: Mutex<Option<(f64, f64, i64)>>,
+    app_handle: std::sync::Mutex<Option<AppHandle>>,
+}
+
+impl LiveRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        data_dir: PathBuf,
+        db: Arc<Mutex<KronisDb>>,
+        owner: Arc<Mutex<String>>,
+        space: Arc<Mutex<String>>,
+        signing_key: Arc<SigningKey>,
+        device_id: String,
+        device_name: String,
+        device_kind: String,
+        hub_addr: String,
+        location_zone: String,
+    ) -> Arc<Self> {
+        let initial = LiveTelemetryDto {
+            hub_addr,
+            sync_addr: "0.0.0.0:11204".to_string(),
+            context_zone: location_zone,
+            device_id: device_id.clone(),
+            device_name: device_name.clone(),
+            device_kind: device_kind.clone(),
+            ..Default::default()
+        };
+        Arc::new(Self {
+            data_dir,
+            db,
+            owner,
+            space,
+            signing_key,
+            device_id,
+            device_name,
+            device_kind,
+            status: Arc::new(Mutex::new(initial)),
+            wake_notify: Arc::new(Notify::new()),
+            sync_state: Arc::new(Mutex::new(None)),
+            file_offsets: Mutex::new(HashMap::new()),
+            rolling_events: Mutex::new(VecDeque::with_capacity(ROLLING_WINDOW_CAP)),
+            last_inference_by_label: Mutex::new(HashMap::new()),
+            presence_last_write_ms: Mutex::new(HashMap::new()),
+            alert_first_seen_ms: Mutex::new(HashMap::new()),
+            alert_notified_os: Mutex::new(HashSet::new()),
+            last_peer_sync_ms: Mutex::new(0),
+            last_phone_gps_ms: Mutex::new(0),
+            last_known_coord: Mutex::new(None),
+            app_handle: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn set_app_handle(&self, app: Option<AppHandle>) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = app;
+        }
+    }
+
+    pub fn clone_app_handle(&self) -> Option<AppHandle> {
+        self.app_handle.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: &S) {
+        if let Some(app) = self.clone_app_handle() {
+            let _ = app.emit(event, payload.clone());
+        }
+    }
+
+    pub async fn snapshot(&self) -> LiveTelemetryDto {
+        self.status.lock().await.clone()
+    }
+
+    pub async fn refresh_space_authorization(&self) {
+        let Some(sync_state) = self.sync_state.lock().await.clone() else {
+            return;
+        };
+        let cfg = load_mesh_config_file(&self.data_dir);
+        let owner_name = self.owner.lock().await.clone();
+        let space_name = self.space.lock().await.clone();
+        sync_state
+            .register_space(
+                Space {
+                    id: space_name.clone(),
+                    name: space_name,
+                    kind: SpaceKind::Private,
+                    owner_user_hash: owner_name,
+                    owner_pubkey_hex: pubkey_hex(&self.signing_key.verifying_key()),
+                    member_pubkeys: cfg.trusted_pubkeys,
+                },
+                vec![],
+                Some(self.db.clone()),
+            )
+            .await;
+    }
+
+    pub async fn touch_device_presence(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        device_kind: &str,
+        sync_addr: Option<String>,
+        force: bool,
+    ) -> bool {
+        let now = now_ms();
+        if !force {
+            let guard = self.presence_last_write_ms.lock().await;
+            if let Some(&prev) = guard.get(device_id)
+                && now - prev < PRESENCE_WRITE_THROTTLE_MS {
+                    return false;
+                }
+        }
+
+        let owner = self.owner.lock().await.clone();
+        let space = self.space.lock().await.clone();
+        let settings = load_settings_file(&self.data_dir);
+        let payload = DevicePresencePayload {
+            device_id: device_id.to_string(),
+            device_name: device_name.to_string(),
+            device_kind: device_kind.to_string(),
+            last_active_ms: now,
+            sync_addr,
+            location_zone: Some(settings.location_zone),
+        };
+        let Ok(val) = serde_json::to_value(&payload) else {
+            return false;
+        };
+        let node = Node {
+            id: format!("presence-{owner}-{device_id}"),
+            kind: "DevicePresence".to_string(),
+            space,
+            owner,
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            payload: val,
+        };
+        let ok = {
+            let db = self.db.lock().await;
+            db.upsert_node(&node).is_ok()
+        };
+        if ok {
+            self.presence_last_write_ms
+                .lock()
+                .await
+                .insert(device_id.to_string(), now);
+        }
+        ok
+    }
+
+    pub async fn sync_peers_now(&self) -> usize {
+        let cfg = load_mesh_config_file(&self.data_dir);
+        if cfg.peers.is_empty() {
+            return 0;
+        }
+        let space = self.space.lock().await.clone();
+        let mut applied_total = 0usize;
+        let mut last_err: Option<String> = None;
+
+        for peer in cfg.peers {
+            let trimmed = peer.addr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let addr = match trimmed.parse::<std::net::SocketAddr>() {
+                Ok(a) => a,
+                Err(_) => {
+                    let Ok(mut addrs) = tokio::net::lookup_host(trimmed).await else {
+                        last_err = Some(format!("lookup_host failed for {trimmed}"));
+                        continue;
+                    };
+                    let Some(a) = addrs.next() else {
+                        last_err = Some(format!("no addr resolved for {trimmed}"));
+                        continue;
+                    };
+                    a
+                }
+            };
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                sync_bidirectional_shared(addr, &space, 0, &self.signing_key, &self.db, None),
+            )
+            .await;
+            match res {
+                Ok(Ok(sync_res)) => {
+                    applied_total += sync_res.applied_changes;
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(format!("{trimmed}: {e}"));
+                }
+                Err(_) => {
+                    last_err = Some(format!("{trimmed}: timeout"));
+                }
+            }
+        }
+        {
+            let mut st = self.status.lock().await;
+            if applied_total > 0 {
+                st.sync_error = None;
+            } else if let Some(err) = last_err {
+                st.sync_error = Some(err);
+            }
+        }
+        if applied_total > 0 {
+            let db = self.db.lock().await;
+            let _ = db.merge_adjacent_same_type_blocks(&space, 60_000);
+        }
+        *self.last_peer_sync_ms.lock().await = now_ms();
+        applied_total
+    }
+
+    pub async fn run_once(
+        self: &Arc<Self>,
+        force_inference: bool,
+    ) -> Result<LiveTelemetryDto, String> {
+        let (batch_count, _event_count, created_from_watch) =
+            self.ingest_new_jsonl_lines().await;
+        let ctx = detect_device_context(&self.data_dir).await;
+
+        let mut presence_dirty = false;
+        if !ctx.screen_locked && ctx.active_app.is_some() {
+            presence_dirty |= self
+                .touch_device_presence(
+                    &self.device_id,
+                    &self.device_name,
+                    &self.device_kind,
+                    Some("0.0.0.0:11204".to_string()),
+                    false,
+                )
+                .await;
+        } else {
+            // Ensure local node is registered at least once
+            let exists = self
+                .presence_last_write_ms
+                .lock()
+                .await
+                .contains_key(&self.device_id);
+            if !exists {
+                presence_dirty |= self
+                    .touch_device_presence(
+                        &self.device_id,
+                        &self.device_name,
+                        &self.device_kind,
+                        Some("0.0.0.0:11204".to_string()),
+                        true,
+                    )
+                    .await;
+            }
+        }
+
+        let updated_inference = self
+            .evaluate_ai(ctx, force_inference || batch_count > 0)
+            .await;
+
+        let now = now_ms();
+        let should_sync = created_from_watch
+            || updated_inference
+            || presence_dirty
+            || (now - *self.last_peer_sync_ms.lock().await >= AUTO_SYNC_INTERVAL_MS);
+        let synced_changes = if should_sync {
+            self.sync_peers_now().await
+        } else {
+            0
+        };
+
+        let alert_changed = self.evaluate_priority_alert().await;
+        self.refresh_gps_hub_hint().await;
+
+        if batch_count > 0
+            || created_from_watch
+            || updated_inference
+            || synced_changes > 0
+            || alert_changed
+        {
+            self.emit_event("kronis-updated", &now_ms());
+        }
+
+        Ok(self.snapshot().await)
+    }
+
+    async fn ingest_new_jsonl_lines(&self) -> (u64, u64, bool) {
+        let telemetry_root = self.data_dir.join("telemetry");
+        if !telemetry_root.exists() {
+            return (0, 0, false);
+        }
+
+        let mut files = Vec::new();
+        collect_jsonl_files(&telemetry_root, &mut files);
+        files.sort();
+
+        let mut new_batches = 0u64;
+        let mut new_events = 0u64;
+        let mut watch_mutated_graph = false;
+
+        for path in files {
+            let prev_offset = {
+                let offsets = self.file_offsets.lock().await;
+                offsets.get(&path).copied().unwrap_or(0)
+            };
+
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() <= prev_offset {
+                continue;
+            }
+
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+            if file.seek(SeekFrom::Start(prev_offset)).is_err() {
+                continue;
+            }
+
+            let mut reader = BufReader::new(file);
+            let mut cursor = prev_offset;
+            let mut line = String::new();
+
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                cursor += n as u64;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(batch) = serde_json::from_str::<TelemetryBatch>(trimmed) else {
+                    continue;
+                };
+
+                new_batches += 1;
+                let (ev_cnt, mutated) = self.apply_batch(batch).await;
+                new_events += ev_cnt;
+                if mutated {
+                    watch_mutated_graph = true;
+                }
+            }
+
+            let mut offsets = self.file_offsets.lock().await;
+            offsets.insert(path, cursor);
+        }
+
+        (new_batches, new_events, watch_mutated_graph)
+    }
+
+    async fn apply_batch(&self, batch: TelemetryBatch) -> (u64, bool) {
+        let mut watch_mutated = false;
+        let mut count = 0u64;
+        let batch_ts = batch.sent_at_ms.unwrap_or_else(now_ms);
+        let device_id = batch.device_id.clone();
+
+        {
+            let mut st = self.status.lock().await;
+            st.total_batches += 1;
+            st.last_batch_ms = Some(batch_ts);
+            st.last_device_id = Some(device_id.clone());
+        }
+
+        let mut rolling_to_add: Vec<AiEvent> = Vec::new();
+        let mut micro_labels_to_record: Vec<(String, String, Option<String>, bool, i64)> =
+            Vec::new();
+        let mut watch_active_gesture = false;
+        let mut hr_samples: Vec<f64> = Vec::new();
+        let mut latest_step_counter: Option<u64> = None;
+        let mut step_detector_delta: u64 = 0;
+        let mut gps_points: Vec<(RoutePoint, String)> = Vec::new();
+
+        if batch.schema == 1 {
+            for s in batch.samples {
+                count += 1;
+                rolling_to_add.push(AiEvent {
+                    ts_ms: s.ts_ms,
+                    kind: "accel".to_string(),
+                    values: vec![s.ax, s.ay, s.az],
+                    value: None,
+                    state: None,
+                    flag: None,
+                    extra: Map::new(),
+                });
+                if let (Some(gx), Some(gy), Some(gz)) = (s.gx, s.gy, s.gz) {
+                    if (gx * gx + gy * gy + gz * gz).sqrt() > 0.35 {
+                        watch_active_gesture = true;
+                    }
+                    rolling_to_add.push(AiEvent {
+                        ts_ms: s.ts_ms,
+                        kind: "gyro".to_string(),
+                        values: vec![gx, gy, gz],
+                        value: None,
+                        state: None,
+                        flag: None,
+                        extra: Map::new(),
+                    });
+                }
+                if let Some(hr) = s.hr {
+                    hr_samples.push(hr);
+                    self.status.lock().await.latest_hr_bpm = Some(hr);
+                    rolling_to_add.push(AiEvent {
+                        ts_ms: s.ts_ms,
+                        kind: "heart_rate".to_string(),
+                        values: vec![hr],
+                        value: Some(hr),
+                        state: None,
+                        flag: None,
+                        extra: Map::new(),
+                    });
+                }
+            }
+        } else {
+            for ev in batch.events {
+                count += 1;
+                match ev.kind.as_str() {
+                    "heart_rate" => {
+                        if let Some(bpm) = ev.value.or_else(|| ev.values.first().copied())
+                            && bpm > 0.0 {
+                                hr_samples.push(bpm);
+                            }
+                    }
+                    "steps" => {
+                        if let Some(sc) = ev.value.or_else(|| ev.values.first().copied())
+                            && sc >= 0.0 {
+                                latest_step_counter = Some(sc as u64);
+                            }
+                    }
+                    "step" => {
+                        step_detector_delta = step_detector_delta.saturating_add(1);
+                    }
+                    "gps" => {
+                        let lat = ev.extra.get("lat").and_then(Value::as_f64);
+                        let lon = ev.extra.get("lon").and_then(Value::as_f64);
+                        if let (Some(lat), Some(lon)) = (lat, lon) {
+                            let ele_m = ev.extra.get("ele").and_then(Value::as_f64);
+                            let speed_mps = ev.extra.get("speed").and_then(Value::as_f64);
+                            let provider = ev
+                                .extra
+                                .get("provider")
+                                .and_then(Value::as_str)
+                                .unwrap_or_else(|| {
+                                    if device_id.starts_with("watch-") {
+                                        "watch"
+                                    } else {
+                                        "phone"
+                                    }
+                                })
+                                .to_string();
+                            gps_points.push((
+                                RoutePoint {
+                                    ts_ms: ev.ts_ms,
+                                    lat,
+                                    lon,
+                                    ele_m,
+                                    hr_bpm: None,
+                                    speed_mps,
+                                },
+                                provider,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                if ev.kind == "micro_label" {
+                    watch_active_gesture = true;
+                    let label = ev
+                        .extra
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let ctx = ev
+                        .extra
+                        .get("context")
+                        .and_then(Value::as_str)
+                        .unwrap_or("watch")
+                        .to_string();
+                    let target_id = ev
+                        .extra
+                        .get("target_node_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let is_neg = ev
+                        .extra
+                        .get("is_negative")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !label.is_empty() {
+                        micro_labels_to_record.push((label, ctx, target_id, is_neg, ev.ts_ms));
+                    }
+                    continue;
+                }
+                if ev.kind == "screen" && ev.state.as_deref() == Some("on") {
+                    watch_active_gesture = true;
+                }
+
+                self.update_status_from_event(&ev).await;
+                rolling_to_add.push(hub_event_to_ai(&ev));
+            }
+        }
+
+        {
+            let mut st = self.status.lock().await;
+            st.total_events += count;
+        }
+
+        // Update watch device presence when user interacts with watch or screen turns on while away from locked desktop
+        let desktop_locked = self.status.lock().await.screen_locked;
+        if !micro_labels_to_record.is_empty() || (watch_active_gesture && desktop_locked) {
+            let watch_key = if device_id.starts_with("watch-") {
+                device_id.clone()
+            } else {
+                format!("watch-{device_id}")
+            };
+            if self
+                .touch_device_presence(
+                    &watch_key,
+                    &device_id,
+                    "watch",
+                    None,
+                    !micro_labels_to_record.is_empty(),
+                )
+                .await
+            {
+                watch_mutated = true;
+            }
+        }
+
+        if !rolling_to_add.is_empty() {
+            let mut buf = self.rolling_events.lock().await;
+            for ev in rolling_to_add {
+                if buf.len() >= ROLLING_WINDOW_CAP {
+                    buf.pop_front();
+                }
+                buf.push_back(ev);
+            }
+        }
+
+        if !micro_labels_to_record.is_empty() {
+            let owner = self.owner.lock().await.clone();
+            let space = self.space.lock().await.clone();
+            let db = self.db.lock().await;
+            for (label, ctx, target_id, is_neg, ts_ms) in micro_labels_to_record {
+                let effective_neg = is_neg || label.eq_ignore_ascii_case("Wrong label");
+                if ctx == "inference_review" {
+                    let resolved_id = target_id.or_else(|| {
+                        db.list_nodes_by_kind("ActivityInference", &space)
+                            .ok()
+                            .and_then(|list| {
+                            list.into_iter().rev().find_map(|n| {
+                                serde_json::from_value::<InferencePayload>(n.payload)
+                                    .ok()
+                                    .filter(|p| p.label == label || effective_neg)
+                                    .map(|_| n.id)
+                            })
+                        })
+                    });
+                    if let Some(inf_id) = resolved_id
+                        && resolve_inference_in_db(
+                            &db,
+                            &owner,
+                            &space,
+                            &inf_id,
+                            !effective_neg,
+                            ts_ms,
+                        )
+                        .is_ok()
+                        {
+                            clear_pending_alert(&self.data_dir);
+                            watch_mutated = true;
+                            continue;
+                        }
+                }
+
+                let active_id = db.active_timeblock(&space).ok().flatten().map(|b| b.id);
+                let payload = MicroLabelPayload {
+                    label: label.clone(),
+                    context: ctx.clone(),
+                    target_node_id: active_id,
+                    is_negative: effective_neg,
+                    ts_ms,
+                };
+                if let Ok(val) = serde_json::to_value(&payload) {
+                    let node = Node {
+                        id: new_uuid_v7(),
+                        kind: "MicroLabel".to_string(),
+                        space: space.clone(),
+                        owner: owner.clone(),
+                        created_at: ts_ms,
+                        updated_at: ts_ms,
+                        deleted: false,
+                        payload: val,
+                    };
+                    if db.upsert_node(&node).is_ok() {
+                        watch_mutated = true;
+                    }
+                }
+                if !effective_neg && !matches!(label.as_str(), "Start" | "Stop" | "Interrupted") {
+                    let title = human_activity_label(&label);
+                    if db
+                        .start_or_switch_timeblock(
+                            &owner,
+                            &space,
+                            ts_ms,
+                            &label,
+                            &title,
+                            "watch_microlabel",
+                            vec![format!("watch:{ctx}:{label}")],
+                        )
+                        .is_ok()
+                    {
+                        watch_mutated = true;
+                    }
+                }
+            }
+        }
+
+        // Persist aggregated daily steps/HR/kcal + active WorkoutSession & smart GPS track
+        if latest_step_counter.is_some()
+            || step_detector_delta > 0
+            || !hr_samples.is_empty()
+            || !gps_points.is_empty()
+        {
+            if let Some((last_pt, _)) = gps_points.last() {
+                *self.last_known_coord.lock().await =
+                    Some((last_pt.lat, last_pt.lon, last_pt.ts_ms));
+            }
+            let coord_opt = gps_points.last().map(|(p, _)| (p.lat, p.lon));
+            let (gps_suppressed, static_zone_name, gps_enabled, weight_kg) =
+                self.check_static_zone(coord_opt).await;
+            let owner = self.owner.lock().await.clone();
+            let space = self.space.lock().await.clone();
+            let today_local = Local::now().date_naive().format("%Y-%m-%d").to_string();
+            let last_phone_ms = *self.last_phone_gps_ms.lock().await;
+            let current_hr = self.status.lock().await.latest_hr_bpm;
+
+            let db = self.db.lock().await;
+            let active_tb = db.active_timeblock(&space).ok().flatten();
+            let workout_active = active_tb
+                .as_ref()
+                .map(|b| is_workout_activity(&b.payload.activity_type))
+                .unwrap_or(false);
+
+            let prev_steps = db.get_or_default_daily_health(&space, &today_local).steps;
+            if let Ok(updated_health) = db.record_health_metrics(
+                &owner,
+                &space,
+                &today_local,
+                latest_step_counter,
+                step_detector_delta,
+                &hr_samples,
+                workout_active,
+                weight_kg,
+                batch_ts,
+            ) {
+                let delta_steps = updated_health.steps.saturating_sub(prev_steps);
+                let gps_src = if !gps_enabled || gps_suppressed {
+                    "suppressed_static_zone"
+                } else {
+                    "none"
+                };
+                if let Ok(Some(session_id)) = db.sync_workout_from_timeblock(
+                    &owner,
+                    &space,
+                    active_tb.as_ref(),
+                    gps_src,
+                    static_zone_name.as_deref(),
+                    delta_steps,
+                    &hr_samples,
+                    weight_kg,
+                    batch_ts,
+                )
+                    && gps_enabled && !gps_suppressed {
+                        for (mut pt, prov) in gps_points {
+                            if prov == "watch" && (pt.ts_ms - last_phone_ms).abs() < 15_000 {
+                                // Phone GPS preferred when nearby; drop redundant watch GPS point.
+                                continue;
+                            }
+                            if pt.hr_bpm.is_none() {
+                                pt.hr_bpm = current_hr;
+                            }
+                            if db
+                                .append_workout_route_point(&owner, &space, &session_id, pt, &prov)
+                                .unwrap_or(false)
+                            {
+                                watch_mutated = true;
+                            }
+                        }
+                    }
+            }
+        }
+
+        (count, watch_mutated)
+    }
+
+    async fn check_static_zone(
+        &self,
+        coord_opt: Option<(f64, f64)>,
+    ) -> (bool, Option<String>, bool, f64) {
+        let settings = load_settings_file(&self.data_dir);
+        let coord = match coord_opt {
+            Some(c) => Some(c),
+            None => self
+                .last_known_coord
+                .lock()
+                .await
+                .filter(|(_, _, ts)| now_ms() - *ts < 180_000)
+                .map(|(lat, lon, _)| (lat, lon)),
+        };
+
+        if !settings.gps_tracking_enabled {
+            return (true, Some("gps_disabled".to_string()), false, settings.body_weight_kg);
+        }
+
+        if let Some((lat, lon)) = coord {
+            for z in &settings.static_zones {
+                if haversine_meters(lat, lon, z.lat, z.lon) <= z.radius_m.max(25.0) {
+                    return (true, Some(z.name.clone()), true, settings.body_weight_kg);
+                }
+            }
+        }
+
+        let zone_lower = settings.location_zone.trim().to_ascii_lowercase();
+        for z in &settings.static_zones {
+            if !zone_lower.is_empty() && zone_lower == z.name.trim().to_ascii_lowercase() {
+                return (true, Some(z.name.clone()), true, settings.body_weight_kg);
+            }
+        }
+
+        (false, None, true, settings.body_weight_kg)
+    }
+
+    async fn refresh_gps_hub_hint(&self) {
+        let space = self.space.lock().await.clone();
+        let active_tb = {
+            let db = self.db.lock().await;
+            db.active_timeblock(&space).ok().flatten()
+        };
+        let workout_active = active_tb
+            .as_ref()
+            .map(|b| is_workout_activity(&b.payload.activity_type))
+            .unwrap_or(false);
+        let (gps_suppressed, static_zone, gps_enabled, weight_kg) =
+            self.check_static_zone(None).await;
+        if let Some(ref tb) = active_tb {
+            if is_workout_activity(&tb.payload.activity_type) {
+                let owner = self.owner.lock().await.clone();
+                let gps_src = if !gps_enabled || gps_suppressed {
+                    "suppressed_static_zone"
+                } else {
+                    "none"
+                };
+                let db = self.db.lock().await;
+                let _ = db.sync_workout_from_timeblock(
+                    &owner,
+                    &space,
+                    Some(tb),
+                    gps_src,
+                    static_zone.as_deref(),
+                    0,
+                    &[],
+                    weight_kg,
+                    now_ms(),
+                );
+            }
+        } else {
+            let owner = self.owner.lock().await.clone();
+            let db = self.db.lock().await;
+            let _ = db.sync_workout_from_timeblock(
+                &owner,
+                &space,
+                None,
+                "none",
+                None,
+                0,
+                &[],
+                weight_kg,
+                now_ms(),
+            );
+        }
+
+        let last_phone_ms = *self.last_phone_gps_ms.lock().await;
+        let phone_gps_active = workout_active && !gps_suppressed && (now_ms() - last_phone_ms < 25_000);
+        let hint = HubGpsHint {
+            workout_active,
+            phone_gps_active,
+            gps_suppressed: gps_suppressed || !gps_enabled,
+            static_zone,
+            phone_gps_last_ms: last_phone_ms,
+        };
+        let _ = write_hub_hint(&self.data_dir, &hint);
+    }
+
+    async fn update_status_from_event(&self, ev: &HubEvent) {
+        let mut st = self.status.lock().await;
+        match ev.kind.as_str() {
+            "heart_rate" => {
+                if let Some(bpm) = ev.value.or_else(|| ev.values.first().copied())
+                    && bpm > 0.0 {
+                        st.latest_hr_bpm = Some(bpm);
+                    }
+            }
+            "steps" => {
+                if let Some(s) = ev.value.or_else(|| ev.values.first().copied()) {
+                    st.latest_steps = Some(s);
+                }
+            }
+            "battery" => {
+                if let Some(pct) = ev
+                    .extra
+                    .get("pct")
+                    .and_then(Value::as_f64)
+                    .or_else(|| ev.extra.get("level").and_then(Value::as_f64))
+                {
+                    st.latest_battery_pct = Some(pct);
+                }
+            }
+            "offbody" => {
+                if let Some(v) = ev.values.first().copied() {
+                    st.latest_worn = Some(v == 0.0);
+                } else if let Some(w) = ev.extra.get("worn").and_then(Value::as_bool) {
+                    st.latest_worn = Some(w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn evaluate_ai(&self, ctx: DetectedContext, run_inference: bool) -> bool {
+        let now = now_ms();
+        let events: Vec<AiEvent> = {
+            let mut buf = self.rolling_events.lock().await;
+            let cutoff = now - 900_000;
+            while let Some(front) = buf.front() {
+                if front.ts_ms < cutoff {
+                    buf.pop_front();
+                } else {
+                    break;
+                }
+            }
+            buf.iter().cloned().collect()
+        };
+
+        let digital_absent = ctx.screen_locked || ctx.active_app.is_none();
+
+        {
+            let mut st = self.status.lock().await;
+            st.context_zone = ctx.location_zone.clone();
+            st.context_app = ctx.active_app.clone();
+            st.screen_locked = ctx.screen_locked;
+            st.digital_absent = digital_absent;
+        }
+
+        if events.is_empty() || !run_inference {
+            return false;
+        }
+
+        let Ok(windows) = extract_windows(
+            &events,
+            &WindowConfig {
+                window_ms: 5_000,
+                step_ms: 2_500,
+            },
+        ) else {
+            return false;
+        };
+        if windows.is_empty() {
+            return false;
+        }
+
+        let cluster_res = cluster_windows(&windows, 1.5, 1).ok();
+        let latest = &windows[windows.len() - 1];
+        let mut features = latest.features.clone();
+        features.digital_absent = digital_absent;
+
+        let motion = infer_motion_pattern(&features);
+        let motion_label = format!("{motion:?}").to_ascii_lowercase();
+
+        let signals = ContextSignals {
+            location_zone: Some(ctx.location_zone.clone()),
+            active_app: ctx.active_app.clone(),
+            is_night: ctx.is_night,
+            nearby_tools: Vec::new(),
+            motion_hint: Some(motion),
+        };
+        let candidate = fuse_top(&features, &signals);
+
+        let owner = self.owner.lock().await.clone();
+        let space = self.space.lock().await.clone();
+
+        let mut scorer = DecisionScorer::default();
+        {
+            let db = self.db.lock().await;
+            if let Ok(labels) = db.list_nodes_by_kind("MicroLabel", &space) {
+                for n in labels {
+                    if let Ok(ml) = serde_json::from_value::<MicroLabelPayload>(n.payload)
+                        && ml.is_negative {
+                            scorer.record_feedback(&FeedbackRecord::wrong_label(
+                                ml.label,
+                                ml.context,
+                                None,
+                                vec![],
+                            ));
+                        }
+                }
+            }
+        }
+
+        let scored = scorer.score_candidate(&candidate, &ctx.location_zone);
+
+        {
+            let mut st = self.status.lock().await;
+            st.latest_motion_pattern = Some(motion_label);
+            st.latest_windows_count = windows.len();
+            st.latest_clusters_count = cluster_res.as_ref().map(|r| r.clusters.len()).unwrap_or(0);
+            st.last_inference_label = Some(scored.label.clone());
+            st.last_inference_band = Some(format!("{:?}", scored.band).to_ascii_lowercase());
+        }
+
+        if scored.band == InferenceBand::Suppress || scored.label == "unknown" {
+            return false;
+        }
+
+        {
+            let db = self.db.lock().await;
+            let active_label = db
+                .active_timeblock(&space)
+                .ok()
+                .flatten()
+                .map(|b| b.payload.activity_type);
+            let pending = db
+                .list_nodes_by_kind("ActivityInference", &space)
+                .unwrap_or_default();
+
+            if active_label.as_deref() == Some(scored.label.as_str()) {
+                let mut cleared = false;
+                for n in pending {
+                    if let Ok(p) = serde_json::from_value::<InferencePayload>(n.payload)
+                        && p.label == scored.label && db.tombstone_node(&n.id, now).is_ok() {
+                            cleared = true;
+                        }
+                }
+                return cleared;
+            }
+
+            let already_pending = pending.iter().any(|n| {
+                serde_json::from_value::<InferencePayload>(n.payload.clone())
+                    .map(|p| p.label == scored.label && p.band != InferenceBand::Suppress)
+                    .unwrap_or(false)
+            });
+            if already_pending {
+                return false;
+            }
+        }
+
+        let should_emit = {
+            let mut dedup = self.last_inference_by_label.lock().await;
+            let prev = dedup.get(&scored.label).copied().unwrap_or(0);
+            if now - prev >= INFERENCE_DEDUP_MS {
+                dedup.insert(scored.label.clone(), now);
+                true
+            } else {
+                false
+            }
+        };
+
+        if !should_emit {
+            return false;
+        }
+
+        let db = self.db.lock().await;
+        if let Ok(val) = serde_json::to_value(&scored) {
+            let inf_node = Node {
+                id: new_uuid_v7(),
+                kind: "ActivityInference".to_string(),
+                space,
+                owner,
+                created_at: now,
+                updated_at: now,
+                deleted: false,
+                payload: val,
+            };
+            return db.upsert_node(&inf_node).is_ok();
+        }
+        false
+    }
+
+    async fn evaluate_priority_alert(self: &Arc<Self>) -> bool {
+        let space = self.space.lock().await.clone();
+        let now = now_ms();
+
+        let (active_block, pending_infs, presence_nodes) = {
+            let db = self.db.lock().await;
+            let active = db.active_timeblock(&space).ok().flatten();
+            let pending = db
+                .list_nodes_by_kind("ActivityInference", &space)
+                .unwrap_or_default();
+            let presences = db
+                .list_nodes_by_kind("DevicePresence", &space)
+                .unwrap_or_default();
+            (active, pending, presences)
+        };
+
+        let mut devices: Vec<(String, String, String, i64, Option<String>)> = Vec::new();
+        for node in presence_nodes {
+            if let Ok(p) = serde_json::from_value::<DevicePresencePayload>(node.payload) {
+                devices.push((
+                    p.device_id,
+                    p.device_name,
+                    p.device_kind,
+                    p.last_active_ms,
+                    p.sync_addr,
+                ));
+            }
+        }
+        devices.sort_by_key(|a| std::cmp::Reverse(a.3));
+
+        let priority = devices.first().cloned();
+        let priority_id = priority.as_ref().map(|d| d.0.clone());
+        let priority_name = priority.as_ref().map(|d| d.1.clone());
+        let priority_kind = priority.as_ref().map(|d| d.2.clone());
+        let priority_ms = priority.as_ref().map(|d| d.3);
+
+        let device_dtos: Vec<DevicePresenceDto> = devices
+            .iter()
+            .map(|d| DevicePresenceDto {
+                device_id: d.0.clone(),
+                device_name: d.1.clone(),
+                device_kind: d.2.clone(),
+                last_active_ms: d.3,
+                is_self: d.0 == self.device_id,
+                is_priority: priority_id.as_deref() == Some(d.0.as_str()),
+                sync_addr: d.4.clone(),
+            })
+            .collect();
+
+        let from_label = active_block
+            .as_ref()
+            .map(|b| b.payload.activity_type.clone());
+        let candidate_inf = pending_infs.into_iter().rev().find_map(|n| {
+            let payload = serde_json::from_value::<InferencePayload>(n.payload).ok()?;
+            if payload.band == InferenceBand::Suppress || payload.label == "unknown" {
+                return None;
+            }
+            if from_label.as_deref() == Some(payload.label.as_str()) {
+                return None;
+            }
+            Some((n.id, n.created_at, payload))
+        });
+
+        let mut next_alert: Option<BlockAlertDto> = None;
+        if let Some((inf_id, created_at_ms, payload)) = candidate_inf {
+            let first_seen_local_ms = {
+                let mut seen = self.alert_first_seen_ms.lock().await;
+                *seen.entry(inf_id.clone()).or_insert(now)
+            };
+            let is_this_priority = priority_id
+                .as_deref()
+                .map(|id| id == self.device_id)
+                .unwrap_or(true);
+            let title = human_activity_label(&payload.label);
+            let band_str = format!("{:?}", payload.band).to_ascii_lowercase();
+
+            let alert = BlockAlertDto {
+                inference_id: inf_id.clone(),
+                label: payload.label.clone(),
+                title: title.clone(),
+                from_label: from_label.clone(),
+                confidence: payload.confidence,
+                band: band_str.clone(),
+                evidence: payload.evidence.clone(),
+                priority_device_id: priority_id.clone(),
+                priority_device_name: priority_name.clone(),
+                priority_device_kind: priority_kind.clone(),
+                priority_last_active_ms: priority_ms,
+                is_this_device_priority: is_this_priority,
+                created_at_ms,
+                first_seen_local_ms,
+            };
+
+            let _ = write_pending_alert(
+                &self.data_dir,
+                &PendingBlockAlert {
+                    inference_id: inf_id.clone(),
+                    label: payload.label,
+                    title,
+                    from_label,
+                    confidence: payload.confidence,
+                    band: band_str,
+                    evidence: payload.evidence,
+                    priority_device_id: priority_id.clone(),
+                    priority_device_name: priority_name.clone(),
+                    priority_device_kind: priority_kind.clone(),
+                    created_at_ms,
+                },
+            );
+
+            let ready_for_os = is_this_priority || (now - first_seen_local_ms >= PRIORITY_GRACE_MS);
+            if ready_for_os {
+                let should_dispatch = self.alert_notified_os.lock().await.insert(inf_id.clone());
+                if should_dispatch {
+                    self.dispatch_os_notification(&alert);
+                }
+            }
+
+            next_alert = Some(alert);
+        } else {
+            clear_pending_alert(&self.data_dir);
+        }
+
+        let mut changed = false;
+        {
+            let mut st = self.status.lock().await;
+            if st.pending_alert != next_alert || st.devices != device_dtos {
+                changed = true;
+            }
+            st.priority_device_id = priority_id;
+            st.priority_device_name = priority_name;
+            st.pending_alert = next_alert.clone();
+            st.devices = device_dtos;
+        }
+        if changed {
+            self.emit_event("kronis-block-alert", &next_alert);
+        }
+        changed
+    }
+
+    fn dispatch_os_notification(self: &Arc<Self>, alert: &BlockAlertDto) {
+        let pct = (alert.confidence * 100.0).round() as i32;
+        let from_part = alert
+            .from_label
+            .as_deref()
+            .map(human_activity_label)
+            .unwrap_or_else(|| "Idle".to_string());
+        let prio_tag = if alert.is_this_device_priority {
+            "Priority device".to_string()
+        } else {
+            format!(
+                "Synced alert (priority: {})",
+                alert
+                    .priority_device_name
+                    .as_deref()
+                    .unwrap_or("another device")
+            )
+        };
+        let summary = format!("Kronis: Switch to {}? ({pct}%)", alert.title);
+        let body = format!("{from_part} → {} · {prio_tag}", alert.title);
+
+        #[cfg(target_os = "linux")]
+        {
+            let rt = Arc::clone(self);
+            let inf_id = alert.inference_id.clone();
+            let is_prio = alert.is_this_device_priority;
+            let urgency = if is_prio { "critical" } else { "normal" };
+            let sync_hint = format!("string:x-canonical-private-synchronous:kronis-block-{inf_id}");
+
+            tokio::spawn(async move {
+                let mut cmd = tokio::process::Command::new("notify-send");
+                cmd.args([
+                    "-a",
+                    "Kronis",
+                    "-u",
+                    urgency,
+                    "-h",
+                    &sync_hint,
+                    "-A",
+                    "accept=Accept",
+                    "-A",
+                    "reject=Wrong label",
+                    &summary,
+                    &body,
+                ]);
+                let Ok(Ok(output)) =
+                    tokio::time::timeout(Duration::from_secs(120), cmd.output()).await
+                else {
+                    return;
+                };
+
+                {
+                    let choice = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if choice == "accept" || choice == "reject" {
+                        let accept = choice == "accept";
+                        let owner = rt.owner.lock().await.clone();
+                        let space = rt.space.lock().await.clone();
+                        let ts = now_ms();
+                        let resolved = {
+                            let db = rt.db.lock().await;
+                            resolve_inference_in_db(&db, &owner, &space, &inf_id, accept, ts)
+                                .is_ok()
+                        };
+                        if resolved {
+                            clear_pending_alert(&rt.data_dir);
+                            let _ = rt
+                                .touch_device_presence(
+                                    &rt.device_id,
+                                    &rt.device_name,
+                                    &rt.device_kind,
+                                    Some("0.0.0.0:11204".to_string()),
+                                    true,
+                                )
+                                .await;
+                            let _ = rt.sync_peers_now().await;
+                            let _ = rt.evaluate_priority_alert().await;
+                            rt.emit_event("kronis-updated", &now_ms());
+                        }
+                    }
+                }
+            });
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            if let Some(app) = self.clone_app_handle() {
+                use tauri_plugin_notification::NotificationExt;
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title(&summary)
+                    .body(&body)
+                    .show();
+            }
+        }
+
+        #[cfg(all(not(target_os = "linux"), not(target_os = "android")))]
+        {
+            let _ = (summary, body);
+        }
+    }
+
+    pub async fn widget_status(&self) -> WidgetStatusResponse {
+        let space = self.space.lock().await.clone();
+        let st = self.status.lock().await.clone();
+        let now = now_ms();
+
+        let today = Local::now().date_naive();
+        let local_ms_for_date = |d: chrono::NaiveDate| -> i64 {
+            let naive = d.and_hms_opt(0, 0, 0).unwrap_or_default();
+            Local
+                .from_local_datetime(&naive)
+                .single()
+                .or_else(|| Local.from_local_datetime(&naive).earliest())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or_else(|| now - (now % 86_400_000))
+        };
+        let window_start_ms = local_ms_for_date(today);
+        let window_end_ms = window_start_ms + 86_400_000;
+        let week_start_date = today - chrono::Duration::days(6);
+        let week_start_ms = local_ms_for_date(week_start_date);
+
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let (active_block, type_colors, today_blocks, week_blocks, daily_health) = {
+            let db = self.db.lock().await;
+            let active = db.active_timeblock(&space).ok().flatten();
+            let mut colors: HashMap<String, String> = HashMap::new();
+            if let Ok(nodes) = db.list_nodes_by_kind("ActivityType", &space) {
+                for n in nodes {
+                    if let Ok(p) = serde_json::from_value::<ActivityTypePayload>(n.payload) {
+                        colors.insert(p.name, p.color_hex);
+                    }
+                }
+            }
+            let today_rows = db
+                .query_timeblocks_overlapping(window_start_ms, window_end_ms, &space)
+                .unwrap_or_default();
+            let week_rows = db
+                .query_timeblocks_overlapping(week_start_ms, now.max(window_end_ms), &space)
+                .unwrap_or_default();
+            let health = db.get_or_default_daily_health(&space, &today_str);
+            (active, colors, today_rows, week_rows, health)
+        };
+        let settings = load_settings_file(&self.data_dir);
+        let (gps_suppressed, static_zone, gps_enabled, _) = self.check_static_zone(None).await;
+        let workout_active = active_block
+            .as_ref()
+            .map(|b| is_workout_activity(&b.payload.activity_type))
+            .unwrap_or(false);
+        let last_phone_ms = *self.last_phone_gps_ms.lock().await;
+        let phone_gps_active = workout_active && !gps_suppressed && (now - last_phone_ms < 25_000);
+
+        let color_for = |act: &str| -> String {
+            type_colors
+                .get(act)
+                .cloned()
+                .unwrap_or_else(|| "#6c63ff".to_string())
+        };
+
+        let mut arc_blocks: Vec<WidgetArcSegment> = today_blocks
+            .iter()
+            .map(|b| WidgetArcSegment {
+                activity_type: b.payload.activity_type.clone(),
+                title: b.payload.title.clone(),
+                color_hex: color_for(&b.payload.activity_type),
+                start_ms: b.payload.start_ms,
+                end_ms: b.payload.end_ms,
+            })
+            .collect();
+        if let Some(ref act) = active_block
+            && !arc_blocks.iter().any(|s| s.start_ms == act.payload.start_ms && s.activity_type == act.payload.activity_type) {
+                arc_blocks.push(WidgetArcSegment {
+                    activity_type: act.payload.activity_type.clone(),
+                    title: act.payload.title.clone(),
+                    color_hex: color_for(&act.payload.activity_type),
+                    start_ms: act.payload.start_ms,
+                    end_ms: act.payload.end_ms,
+                });
+            }
+
+        // Compute 7-day stacked bars + cumulative breakdown
+        let mut totals_by_type: HashMap<String, i64> = HashMap::new();
+        let mut total_week_ms: i64 = 0;
+        let mut graph_days: Vec<WidgetDayBar> = Vec::with_capacity(7);
+        for offset in 0..7 {
+            let day = week_start_date + chrono::Duration::days(offset);
+            let d_start = local_ms_for_date(day);
+            let d_end = (d_start + 86_400_000).min(now);
+            let mut per_type: HashMap<String, i64> = HashMap::new();
+            let mut day_total: i64 = 0;
+            if d_end > d_start {
+                for b in &week_blocks {
+                    let s = b.payload.start_ms.max(d_start);
+                    let e = b.payload.end_ms.unwrap_or(now).min(d_end);
+                    if e > s {
+                        let dur = e - s;
+                        day_total += dur;
+                        total_week_ms += dur;
+                        *per_type.entry(b.payload.activity_type.clone()).or_insert(0) += dur;
+                        *totals_by_type.entry(b.payload.activity_type.clone()).or_insert(0) += dur;
+                    }
+                }
+            }
+            let mut segments: Vec<WidgetDaySegment> = per_type
+                .into_iter()
+                .map(|(act, duration_ms)| WidgetDaySegment {
+                    color_hex: color_for(&act),
+                    activity_type: act,
+                    duration_ms,
+                })
+                .collect();
+            segments.sort_by_key(|a| std::cmp::Reverse(a.duration_ms));
+            graph_days.push(WidgetDayBar {
+                day_label: day.format("%a").to_string(),
+                total_ms: day_total,
+                segments,
+            });
+        }
+
+        let mut graph_breakdown: Vec<WidgetGraphSlice> = totals_by_type
+            .into_iter()
+            .map(|(act, duration_ms)| WidgetGraphSlice {
+                label: human_activity_label(&act),
+                color_hex: color_for(&act),
+                activity_type: act,
+                duration_ms,
+                percentage: if total_week_ms > 0 {
+                    duration_ms as f64 / total_week_ms as f64
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        graph_breakdown.sort_by_key(|a| std::cmp::Reverse(a.duration_ms));
+        graph_breakdown.truncate(5);
+
+        let active_dto = active_block.map(|b| {
+            let color_hex = color_for(&b.payload.activity_type);
+            WidgetActiveBlock {
+                id: b.id,
+                activity_type: b.payload.activity_type,
+                title: b.payload.title,
+                color_hex,
+                start_ms: b.payload.start_ms,
+                source: b.payload.source,
+            }
+        });
+
+        let quick_keys = [
+            "coding",
+            "study.pathology",
+            "clinical.microscopy",
+            "study.anki",
+            "break.rest",
+            "workout",
+        ];
+        let quick_labels = quick_keys
+            .into_iter()
+            .map(|name| WidgetQuickLabel {
+                name: name.to_string(),
+                label: human_activity_label(name),
+                color_hex: color_for(name),
+            })
+            .collect();
+
+        WidgetStatusResponse {
+            online: true,
+            now_ms: now,
+            device_id: self.device_id.clone(),
+            device_name: self.device_name.clone(),
+            device_kind: self.device_kind.clone(),
+            location_zone: st.context_zone,
+            active_block: active_dto,
+            pending_alert: st.pending_alert,
+            priority_device_name: st.priority_device_name,
+            latest_hr_bpm: st.latest_hr_bpm,
+            latest_battery_pct: st.latest_battery_pct,
+            latest_motion_pattern: st.latest_motion_pattern,
+            total_events: st.total_events,
+            quick_labels,
+            window_start_ms,
+            window_end_ms,
+            sunrise_frac: 6.25 / 24.0,
+            sunset_frac: 17.75 / 24.0,
+            arc_blocks,
+            graph_breakdown,
+            graph_days,
+            daily_steps: daily_health.steps,
+            daily_kcal: daily_health.active_kcal,
+            workout_active,
+            gps_tracking_enabled: gps_enabled,
+            phone_gps_active,
+            gps_suppressed,
+            static_zone,
+            static_zones: settings.static_zones,
+        }
+    }
+}
+
+pub fn spawn_background_services(
+    runtime: Arc<LiveRuntime>,
+    signing_key: Arc<SigningKey>,
+) {
+    let hub_rt = runtime.clone();
+    tokio::spawn(async move {
+        let cfg = load_mesh_config_file(&hub_rt.data_dir);
+        let addr = cfg.hub_addr;
+        match TcpListener::bind(&addr).await {
+            Ok(listener) => {
+                {
+                    let mut st = hub_rt.status.lock().await;
+                    st.hub_running = true;
+                    st.hub_addr = addr.clone();
+                    st.hub_error = None;
+                }
+                hub_rt.emit_event("kronis-updated", &now_ms());
+                loop {
+                    let Ok((stream, _peer)) = listener.accept().await else {
+                        continue;
+                    };
+                    let dir = hub_rt.data_dir.clone();
+                    let notify = hub_rt.wake_notify.clone();
+                    tokio::spawn(async move {
+                        if handle_connection(stream, &dir, false).await.is_ok() {
+                            notify.notify_one();
+                        }
+                    });
+                }
+            }
+            Err(err) => {
+                let mut st = hub_rt.status.lock().await;
+                st.hub_running = false;
+                st.hub_addr = addr;
+                st.hub_error = Some(err.to_string());
+                hub_rt.emit_event("kronis-updated", &now_ms());
+            }
+        }
+    });
+
+    let sync_rt = runtime.clone();
+    tokio::spawn(async move {
+        let sync_state = SyncServerState::new(signing_key.clone(), sync_rt.db.clone());
+        let server_notify = sync_state.notify.clone();
+        *sync_rt.sync_state.lock().await = Some(sync_state.clone());
+        sync_rt.refresh_space_authorization().await;
+
+        let forward_wake = sync_rt.wake_notify.clone();
+        let merge_rt = sync_rt.clone();
+        tokio::spawn(async move {
+            loop {
+                server_notify.notified().await;
+                let space = merge_rt.space.lock().await.clone();
+                {
+                    let db = merge_rt.db.lock().await;
+                    let _ = db.merge_adjacent_same_type_blocks(&space, 60_000);
+                }
+                forward_wake.notify_one();
+            }
+        });
+
+        match TcpListener::bind("0.0.0.0:11204").await {
+            Ok(listener) => {
+                {
+                    let mut st = sync_rt.status.lock().await;
+                    st.sync_running = true;
+                    st.sync_addr = "0.0.0.0:11204".to_string();
+                    st.sync_error = None;
+                }
+                sync_rt.emit_event("kronis-updated", &now_ms());
+                let _ = serve_sync(listener, sync_state).await;
+            }
+            Err(err) => {
+                let mut st = sync_rt.status.lock().await;
+                st.sync_running = false;
+                st.sync_error = Some(err.to_string());
+                sync_rt.emit_event("kronis-updated", &now_ms());
+            }
+        }
+    });
+
+    let widget_rt = runtime.clone();
+    tokio::spawn(async move {
+        if let Ok(listener) = TcpListener::bind(WIDGET_HTTP_ADDR).await {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    continue;
+                };
+                let rt = widget_rt.clone();
+                tokio::spawn(async move {
+                    handle_widget_http(stream, rt).await;
+                });
+            }
+        }
+    });
+
+    let worker_rt = runtime;
+    tokio::spawn(async move {
+        let _ = worker_rt.run_once(false).await;
+        loop {
+            tokio::select! {
+                _ = worker_rt.wake_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+            let _ = worker_rt.run_once(false).await;
+        }
+    });
+}
+
+fn hub_event_to_ai(ev: &HubEvent) -> AiEvent {
+    AiEvent {
+        ts_ms: ev.ts_ms,
+        kind: ev.kind.clone(),
+        values: ev.values.clone(),
+        value: ev.value,
+        state: ev.state.clone(),
+        flag: ev.flag,
+        extra: ev.extra.clone(),
+    }
+}
+
+fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_jsonl_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+struct DetectedContext {
+    location_zone: String,
+    active_app: Option<String>,
+    screen_locked: bool,
+    is_night: bool,
+}
+
+async fn detect_device_context(data_dir: &Path) -> DetectedContext {
+    let settings = load_settings_file(data_dir);
+    let hour = Local::now().hour();
+    let is_night = !(6..22).contains(&hour);
+
+    if cfg!(target_os = "android") {
+        return DetectedContext {
+            location_zone: settings.location_zone,
+            active_app: Some("mobile_app".to_string()),
+            screen_locked: false,
+            is_night,
+        };
+    }
+
+    let mut screen_locked = false;
+    for bin in ["qdbus-qt6", "qdbus"] {
+        if let Ok(o) = tokio::process::Command::new(bin)
+            .args([
+                "org.freedesktop.ScreenSaver",
+                "/ScreenSaver",
+                "GetActive",
+            ])
+            .output()
+            .await
+            && o.status.success() {
+                screen_locked = String::from_utf8_lossy(&o.stdout).trim() == "true";
+                break;
+            }
+    }
+
+    let active_app = if screen_locked {
+        None
+    } else {
+        detect_active_app().await
+    };
+
+    DetectedContext {
+        location_zone: settings.location_zone,
+        active_app,
+        screen_locked,
+        is_night,
+    }
+}
+
+async fn detect_active_app() -> Option<String> {
+    if let Ok(out) = tokio::process::Command::new("xdotool")
+        .args(["getactivewindow", "getwindowname"])
+        .output()
+        .await
+        && out.status.success() {
+            let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !title.is_empty() {
+                return Some(categorize_window_title(&title));
+            }
+        }
+
+    if let Ok(out) = tokio::process::Command::new("pgrep")
+        .args([
+            "-x",
+            "nvim|code|anki|okular|zathura|firefox|chromium|antigravity",
+        ])
+        .output()
+        .await
+        && out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+            return Some("desktop:ide_or_reader".to_string());
+        }
+    None
+}
+
+fn categorize_window_title(title: &str) -> String {
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("nvim") || lower.contains("code") || lower.contains("rust") {
+        "vscode".to_string()
+    } else if lower.contains("anki") {
+        "anki".to_string()
+    } else if lower.contains("okular") || lower.contains("zathura") || lower.contains(".pdf") {
+        "pdf_reader".to_string()
+    } else if lower.contains("firefox") || lower.contains("chromium") {
+        "browser".to_string()
+    } else {
+        "desktop_app".to_string()
+    }
+}
+
+async fn handle_widget_http(
+    mut stream: TcpStream,
+    runtime: Arc<LiveRuntime>,
+) {
+    let mut reader = TokioBufReader::new(&mut stream);
+    let mut request_line = String::new();
+    let read_req = tokio::time::timeout(
+        Duration::from_secs(3),
+        reader.read_line(&mut request_line),
+    )
+    .await;
+    if !matches!(read_req, Ok(Ok(n)) if n > 0) || request_line.len() > 8192 {
+        return;
+    }
+
+    // Drain HTTP headers until blank line with line & size bounds
+    let mut line = String::new();
+    for _ in 0..64 {
+        line.clear();
+        let res = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await;
+        match res {
+            Ok(Ok(n)) if n > 0 && line.len() <= 8192 => {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let raw_target = parts.next().unwrap_or("/status");
+    let (path, query_str) = raw_target
+        .split_once('?')
+        .unwrap_or((raw_target, ""));
+    let query = parse_query(query_str);
+
+    if method == "OPTIONS" {
+        let _ = write_http_json(&mut stream, 204, "").await;
+        return;
+    }
+
+    match path {
+        "/status" => {
+            let status = runtime.widget_status().await;
+            if let Ok(body) = serde_json::to_string(&status) {
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            }
+        }
+        "/telemetry" => {
+            let snap = runtime.snapshot().await;
+            if let Ok(body) = serde_json::to_string(&snap) {
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            }
+        }
+        "/ai-pass" => {
+            let _ = runtime
+                .touch_device_presence(
+                    &runtime.device_id,
+                    &runtime.device_name,
+                    &runtime.device_kind,
+                    Some("0.0.0.0:11204".to_string()),
+                    true,
+                )
+                .await;
+            match runtime.run_once(true).await {
+                Ok(snap) => {
+                    if let Ok(body) = serde_json::to_string(&snap) {
+                        let _ = write_http_json(&mut stream, 200, &body).await;
+                    }
+                }
+                Err(err) => {
+                    let body = serde_json::json!({ "error": err }).to_string();
+                    let _ = write_http_json(&mut stream, 500, &body).await;
+                }
+            }
+        }
+        "/reload" => {
+            runtime.refresh_space_authorization().await;
+            let _ = runtime.evaluate_priority_alert().await;
+            runtime.wake_notify.notify_one();
+            let _ = write_http_json(&mut stream, 200, r#"{"ok":true}"#).await;
+        }
+        "/sync" => {
+            let changes = runtime.sync_peers_now().await;
+            let _ = runtime.evaluate_priority_alert().await;
+            runtime.wake_notify.notify_one();
+            let body = serde_json::json!({ "ok": true, "applied_changes": changes }).to_string();
+            let _ = write_http_json(&mut stream, 200, &body).await;
+        }
+        "/fitness" => {
+            let days = query
+                .get("days")
+                .and_then(|d| d.parse::<usize>().ok())
+                .unwrap_or(14)
+                .clamp(1, 90);
+            let space = runtime.space.lock().await.clone();
+            let today_local = Local::now().date_naive().format("%Y-%m-%d").to_string();
+            let snap = {
+                let db = runtime.db.lock().await;
+                db.get_fitness_snapshot(&space, &today_local, days)
+            };
+            match snap {
+                Ok(dto) => {
+                    if let Ok(body) = serde_json::to_string(&dto) {
+                        let _ = write_http_json(&mut stream, 200, &body).await;
+                    }
+                }
+                Err(err) => {
+                    let body = serde_json::json!({ "error": err.to_string() }).to_string();
+                    let _ = write_http_json(&mut stream, 500, &body).await;
+                }
+            }
+        }
+        "/gps" => {
+            let lat = query.get("lat").and_then(|s| s.parse::<f64>().ok());
+            let lon = query.get("lon").and_then(|s| s.parse::<f64>().ok());
+            let ele = query.get("ele").and_then(|s| s.parse::<f64>().ok());
+            let speed = query.get("speed").and_then(|s| s.parse::<f64>().ok());
+            let ts = query
+                .get("ts_ms")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or_else(now_ms);
+            let provider = query
+                .get("provider")
+                .cloned()
+                .unwrap_or_else(|| "phone".to_string());
+
+            if let (Some(lat_v), Some(lon_v)) = (lat, lon) {
+                if !is_valid_coord(lat_v, lon_v) {
+                    let body = serde_json::json!({ "ok": false, "error": "invalid lat/lon range" }).to_string();
+                    let _ = write_http_json(&mut stream, 400, &body).await;
+                    return;
+                }
+                *runtime.last_known_coord.lock().await = Some((lat_v, lon_v, ts));
+                if provider == "phone" {
+                    *runtime.last_phone_gps_ms.lock().await = ts;
+                }
+                let (suppressed, zone_name, gps_enabled, weight_kg) =
+                    runtime.check_static_zone(Some((lat_v, lon_v))).await;
+                let owner = runtime.owner.lock().await.clone();
+                let space = runtime.space.lock().await.clone();
+                let current_hr = runtime.status.lock().await.latest_hr_bpm;
+                let mut recorded = false;
+                let mut workout_active = false;
+
+                {
+                    let db = runtime.db.lock().await;
+                    if let Ok(Some(tb)) = db.active_timeblock(&space)
+                        && is_workout_activity(&tb.payload.activity_type) {
+                            workout_active = true;
+                            let gps_src = if !gps_enabled || suppressed {
+                                "suppressed_static_zone"
+                            } else {
+                                provider.as_str()
+                            };
+                            if let Ok(Some(session_id)) = db.sync_workout_from_timeblock(
+                                &owner,
+                                &space,
+                                Some(&tb),
+                                gps_src,
+                                zone_name.as_deref(),
+                                0,
+                                &[],
+                                weight_kg,
+                                ts,
+                            )
+                                && gps_enabled && !suppressed {
+                                    recorded = db
+                                        .append_workout_route_point(
+                                            &owner,
+                                            &space,
+                                            &session_id,
+                                            RoutePoint {
+                                                ts_ms: ts,
+                                                lat: lat_v,
+                                                lon: lon_v,
+                                                ele_m: ele,
+                                                hr_bpm: current_hr,
+                                                speed_mps: speed,
+                                            },
+                                            &provider,
+                                        )
+                                        .unwrap_or(false);
+                                }
+                        }
+                }
+                runtime.refresh_gps_hub_hint().await;
+                if recorded {
+                    runtime.emit_event("kronis-updated", &now_ms());
+                }
+                let body = serde_json::json!({
+                    "ok": true,
+                    "workout_active": workout_active,
+                    "gps_suppressed": suppressed || !gps_enabled,
+                    "static_zone": zone_name,
+                    "recorded": recorded
+                })
+                .to_string();
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            } else {
+                let body = serde_json::json!({ "ok": false, "error": "missing lat/lon" }).to_string();
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            }
+        }
+        "/static-zone" => {
+            let name = query
+                .get("name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Home".to_string());
+            let radius_m = query
+                .get("radius_m")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(150.0)
+                .clamp(25.0, 5000.0);
+            let explicit_lat = query.get("lat").and_then(|s| s.parse::<f64>().ok());
+            let explicit_lon = query.get("lon").and_then(|s| s.parse::<f64>().ok());
+            let coord = match (explicit_lat, explicit_lon) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => runtime
+                    .last_known_coord
+                    .lock()
+                    .await
+                    .map(|(a, b, _)| (a, b)),
+            };
+            if let Some((lat, lon)) = coord {
+                if !is_valid_coord(lat, lon) {
+                    let body = serde_json::json!({ "ok": false, "error": "invalid lat/lon range" }).to_string();
+                    let _ = write_http_json(&mut stream, 400, &body).await;
+                    return;
+                }
+                let mut settings = load_settings_file(&runtime.data_dir);
+                settings
+                    .static_zones
+                    .retain(|z| !z.name.eq_ignore_ascii_case(&name));
+                settings.static_zones.push(StaticSafeZone {
+                    name: name.clone(),
+                    lat,
+                    lon,
+                    radius_m,
+                });
+                let _ = save_settings_file(&runtime.data_dir, &settings);
+                runtime.refresh_gps_hub_hint().await;
+                let body = serde_json::json!({ "ok": true, "static_zones": settings.static_zones }).to_string();
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            } else {
+                let body = serde_json::json!({ "ok": false, "error": "no GPS fix available yet" }).to_string();
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            }
+        }
+        "/switch" => {
+            if let Some(label) = query.get("label").filter(|s| !s.is_empty()) {
+                let owner = runtime.owner.lock().await.clone();
+                let space = runtime.space.lock().await.clone();
+                let ts = now_ms();
+                let clean_label = label.trim().to_string();
+                let title = human_activity_label(&clean_label);
+                {
+                    let db = runtime.db.lock().await;
+                    let micro_payload = MicroLabelPayload {
+                        label: clean_label.clone(),
+                        context: "widget".to_string(),
+                        target_node_id: None,
+                        is_negative: false,
+                        ts_ms: ts,
+                    };
+                    if let Ok(val) = serde_json::to_value(&micro_payload) {
+                        let _ = db.upsert_node(&Node {
+                            id: new_uuid_v7(),
+                            kind: "MicroLabel".to_string(),
+                            space: space.clone(),
+                            owner: owner.clone(),
+                            created_at: ts,
+                            updated_at: ts,
+                            deleted: false,
+                            payload: val,
+                        });
+                    }
+                    let _ = db.start_or_switch_timeblock(
+                        &owner,
+                        &space,
+                        ts,
+                        &clean_label,
+                        &title,
+                        "widget",
+                        vec![format!("widget:{clean_label}")],
+                    );
+                }
+                let _ = runtime
+                    .touch_device_presence(
+                        &runtime.device_id,
+                        &runtime.device_name,
+                        &runtime.device_kind,
+                        Some("0.0.0.0:11204".to_string()),
+                        true,
+                    )
+                    .await;
+                let _ = runtime.evaluate_priority_alert().await;
+                runtime.wake_notify.notify_one();
+                runtime.emit_event("kronis-updated", &now_ms());
+            }
+            let status = runtime.widget_status().await;
+            if let Ok(body) = serde_json::to_string(&status) {
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            }
+        }
+        "/resolve" => {
+            if let Some(inf_id) = query.get("id").filter(|s| !s.is_empty()) {
+                let accept = query
+                    .get("accept")
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(false);
+                let owner = runtime.owner.lock().await.clone();
+                let space = runtime.space.lock().await.clone();
+                let ts = now_ms();
+                let resolved = {
+                    let db = runtime.db.lock().await;
+                    resolve_inference_in_db(&db, &owner, &space, inf_id, accept, ts).is_ok()
+                };
+                if resolved {
+                    clear_pending_alert(&runtime.data_dir);
+                    let _ = runtime
+                        .touch_device_presence(
+                            &runtime.device_id,
+                            &runtime.device_name,
+                            &runtime.device_kind,
+                            Some("0.0.0.0:11204".to_string()),
+                            true,
+                        )
+                        .await;
+                    let _ = runtime.evaluate_priority_alert().await;
+                    runtime.wake_notify.notify_one();
+                    runtime.emit_event("kronis-updated", &now_ms());
+                }
+            }
+            let status = runtime.widget_status().await;
+            if let Ok(body) = serde_json::to_string(&status) {
+                let _ = write_http_json(&mut stream, 200, &body).await;
+            }
+        }
+        _ => {
+            let _ = write_http_json(&mut stream, 404, r#"{"error":"not_found"}"#).await;
+        }
+    }
+}
+
+async fn write_http_json(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        204 => "No Content",
+        _ => "Not Found",
+    };
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body.as_bytes()).await?;
+    }
+    stream.flush().await
+}
+
+fn parse_query(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

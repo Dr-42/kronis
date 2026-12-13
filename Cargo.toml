@@ -1,6 +1,33 @@
-[package]
-name = "kronis"
+[workspace]
+resolver = "3"
+members = [
+    "crates/kronis-core",
+    "crates/kronis-sync",
+    "crates/kronis-telemetry-hub",
+    "crates/kronis-ai",
+    "crates/kronis-cli",
+]
+exclude = [
+    "apps/kronis-desktop/src-tauri",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+authors = ["Spandan Roy <royspandan1@gmail.com>"]
+license = "MIT"
 
-[dependencies]
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled", "load_extension"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
