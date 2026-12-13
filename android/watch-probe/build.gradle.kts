@@ -32,5 +32,5 @@ android {
 }
 
 dependencies {
-    // Plain Android framework + Kotlin stdlib only (android.useAndroidX=false).
+    implementation("androidx.wear.watchface:watchface-complications-data-source:1.2.1")
 }

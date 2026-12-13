@@ -26,6 +26,10 @@
         <label for="an-end">Range End</label>
         <input id="an-end" type="datetime-local" step="60" v-model="endLocal" />
       </div>
+      <label class="health-toggle">
+        <input type="checkbox" v-model="includeHealth" @change="onToggleHealth" />
+        <span>Include Health &amp; Fitness</span>
+      </label>
       <button type="button" class="btn btn-primary" :disabled="!isValidRange" @click="fetchAnalysis">
         Compute Analysis
       </button>
@@ -99,6 +103,89 @@
         <div v-else class="empty-msg">No daily trend buckets in this range.</div>
       </div>
     </div>
+
+    <div v-if="summary && includeHealth" class="health-section">
+      <div class="card health-kpi-card">
+        <div class="trend-head">
+          <div>
+            <div class="section-label" style="margin: 0">Health &amp; Fitness Summary</div>
+            <div class="health-subnote">Aggregated read-only view across range · raw fitness log untouched</div>
+          </div>
+          <span class="badge">{{ filteredDailyHealth.length }}d · {{ filteredWorkouts.length }} workouts</span>
+        </div>
+
+        <div class="health-kpi-grid">
+          <div class="hk-tile">
+            <div class="hk-label">Steps</div>
+            <div class="hk-val mono">{{ healthTotals.steps.toLocaleString() }}</div>
+          </div>
+          <div class="hk-tile">
+            <div class="hk-label">Active Energy</div>
+            <div class="hk-val mono">{{ Math.round(healthTotals.activeKcal).toLocaleString() }} kcal</div>
+          </div>
+          <div class="hk-tile">
+            <div class="hk-label">Distance</div>
+            <div class="hk-val mono">{{ (healthTotals.distanceM / 1000).toFixed(2) }} km</div>
+          </div>
+          <div class="hk-tile">
+            <div class="hk-label">Active Mins</div>
+            <div class="hk-val mono">{{ Math.round(healthTotals.activeMinutes) }} min</div>
+          </div>
+          <div class="hk-tile">
+            <div class="hk-label">Mean / Peak HR</div>
+            <div class="hk-val mono">
+              {{ healthTotals.avgHr !== null ? Math.round(healthTotals.avgHr) : '—' }} /
+              {{ healthTotals.maxHr !== null ? Math.round(healthTotals.maxHr) : '—' }} bpm
+            </div>
+          </div>
+          <div class="hk-tile">
+            <div class="hk-label">Workouts</div>
+            <div class="hk-val mono">
+              {{ filteredWorkouts.length }} ({{ formatTotal(healthTotals.workoutDurationMs) }})
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="analysis-grid">
+        <div class="card">
+          <div class="trend-head">
+            <div class="section-label" style="margin: 0">Daily Steps &amp; Active Energy</div>
+            <span class="badge">{{ filteredDailyHealth.length }} days</span>
+          </div>
+          <health-trend-chart
+            v-if="filteredDailyHealth.length > 0"
+            :dailySummaries="filteredDailyHealth"
+          />
+          <div v-else class="empty-msg">No daily health summaries in this range.</div>
+        </div>
+
+        <div class="card">
+          <div class="trend-head">
+            <div class="section-label" style="margin: 0">Workouts in Range</div>
+            <span class="badge">{{ filteredWorkouts.length }} sessions</span>
+          </div>
+          <div v-if="filteredWorkouts.length > 0" class="workout-list">
+            <div v-for="w in filteredWorkouts" :key="w.session_id" class="wk-row">
+              <div class="wk-main">
+                <span class="wk-title">{{ w.payload.title || w.payload.activity_type }}</span>
+                <span class="mono wk-meta">
+                  {{ formatWorkoutTime(w.payload.start_ms) }} ·
+                  {{ formatTotal((w.payload.end_ms ?? endMs) - w.payload.start_ms) }}
+                </span>
+              </div>
+              <div class="mono wk-stats">
+                <span>{{ (w.payload.distance_m / 1000).toFixed(2) }} km</span>
+                <span>{{ Math.round(w.payload.calories_kcal) }} kcal</span>
+                <span v-if="w.payload.avg_hr_bpm !== null">{{ Math.round(w.payload.avg_hr_bpm) }} bpm</span>
+                <span class="gps-tag">{{ w.payload.static_zone_suppressed || w.payload.gps_source }}</span>
+              </div>
+            </div>
+          </div>
+          <div v-else class="empty-msg">No recorded workout sessions in this range.</div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -107,11 +194,15 @@ import { defineComponent } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import PieChart from '../components/charts/PieChart.vue';
 import TrendChart from '../components/charts/TrendChart.vue';
+import HealthTrendChart from '../components/charts/HealthTrendChart.vue';
 import ErrorDisplay from '../components/subviews/ErrorDisplay.vue';
 import {
   ActivityTypeDto,
   AnalysisSummary,
+  DailyHealthSummaryPayload,
+  FitnessSnapshotDto,
   HomeStateDto,
+  WorkoutWithRouteDto,
   activityColor,
   activityLabel,
   formatDurationMs,
@@ -124,6 +215,7 @@ export default defineComponent({
   components: {
     PieChart,
     TrendChart,
+    HealthTrendChart,
     ErrorDisplay,
   },
   data() {
@@ -135,6 +227,8 @@ export default defineComponent({
       summary: null as AnalysisSummary | null,
       activityTypes: [] as ActivityTypeDto[],
       selectedTypes: [] as string[],
+      includeHealth: true,
+      fitnessSnapshot: null as FitnessSnapshotDto | null,
       errorText: '',
     };
   },
@@ -147,6 +241,90 @@ export default defineComponent({
     },
     isValidRange(): boolean {
       return !Number.isNaN(this.startMs) && !Number.isNaN(this.endMs) && this.endMs > this.startMs;
+    },
+    startDayStr(): string {
+      return toDatetimeLocalValue(this.startMs).slice(0, 10);
+    },
+    endDayStr(): string {
+      return toDatetimeLocalValue(this.endMs).slice(0, 10);
+    },
+    filteredDailyHealth(): DailyHealthSummaryPayload[] {
+      if (!this.fitnessSnapshot || !this.includeHealth) return [];
+      const byDate = new Map<string, DailyHealthSummaryPayload>();
+      for (const item of this.fitnessSnapshot.daily_history) {
+        byDate.set(item.date, item);
+      }
+      if (this.fitnessSnapshot.today?.date) {
+        byDate.set(this.fitnessSnapshot.today.date, this.fitnessSnapshot.today);
+      }
+      return Array.from(byDate.values())
+        .filter((d) => d.date >= this.startDayStr && d.date <= this.endDayStr)
+        .sort((a, b) => a.date.localeCompare(b.date));
+    },
+    filteredWorkouts(): WorkoutWithRouteDto[] {
+      if (!this.fitnessSnapshot || !this.includeHealth) return [];
+      return this.fitnessSnapshot.workouts
+        .filter((w) => {
+          const wEnd = w.payload.end_ms ?? this.endMs;
+          return wEnd >= this.startMs && w.payload.start_ms <= this.endMs;
+        })
+        .sort((a, b) => b.payload.start_ms - a.payload.start_ms);
+    },
+    healthTotals() {
+      let steps = 0;
+      let activeKcal = 0;
+      let distanceM = 0;
+      let activeMinutes = 0;
+      let hrWeightedSum = 0;
+      let hrWeightTotal = 0;
+      let hrSimpleSum = 0;
+      let hrSimpleCount = 0;
+      let maxHr: number | null = null;
+
+      for (const d of this.filteredDailyHealth) {
+        steps += d.steps;
+        activeKcal += d.active_kcal;
+        distanceM += d.distance_m;
+        activeMinutes += d.active_minutes;
+        if (d.avg_hr_bpm !== null && d.avg_hr_bpm > 0) {
+          if (d.hr_sample_count > 0) {
+            hrWeightedSum += d.avg_hr_bpm * d.hr_sample_count;
+            hrWeightTotal += d.hr_sample_count;
+          } else {
+            hrSimpleSum += d.avg_hr_bpm;
+            hrSimpleCount += 1;
+          }
+        }
+        if (d.max_hr_bpm !== null && (maxHr === null || d.max_hr_bpm > maxHr)) {
+          maxHr = d.max_hr_bpm;
+        }
+      }
+
+      let workoutDurationMs = 0;
+      for (const w of this.filteredWorkouts) {
+        const wEnd = w.payload.end_ms ?? this.endMs;
+        workoutDurationMs += Math.max(0, wEnd - w.payload.start_ms);
+        if (w.payload.max_hr_bpm !== null && (maxHr === null || w.payload.max_hr_bpm > maxHr)) {
+          maxHr = w.payload.max_hr_bpm;
+        }
+      }
+
+      const avgHr =
+        hrWeightTotal > 0
+          ? hrWeightedSum / hrWeightTotal
+          : hrSimpleCount > 0
+            ? hrSimpleSum / hrSimpleCount
+            : null;
+
+      return {
+        steps,
+        activeKcal,
+        distanceM,
+        activeMinutes,
+        avgHr,
+        maxHr,
+        workoutDurationMs,
+      };
     },
   },
   methods: {
@@ -162,7 +340,11 @@ export default defineComponent({
       if (!this.isValidRange) return;
       this.errorText = '';
       try {
-        const [summary, home] = await Promise.all([
+        const lookbackDays = Math.max(
+          2,
+          Math.min(365, Math.ceil((Date.now() - this.startMs) / 86_400_000) + 2)
+        );
+        const [summary, home, fitness] = await Promise.all([
           invoke<AnalysisSummary>('get_analysis', {
             startMs: this.startMs,
             endMs: this.endMs,
@@ -171,12 +353,33 @@ export default defineComponent({
             windowStartMs: this.startMs,
             windowEndMs: this.endMs,
           }),
+          this.includeHealth
+            ? invoke<FitnessSnapshotDto>('get_fitness_snapshot', { days: lookbackDays })
+            : Promise.resolve(this.fitnessSnapshot),
         ]);
         this.summary = summary;
         this.activityTypes = home.activity_types;
+        if (this.includeHealth) {
+          this.fitnessSnapshot = fitness;
+        }
       } catch (e) {
         this.errorText = formatError(e);
       }
+    },
+    async onToggleHealth() {
+      if (this.includeHealth && !this.fitnessSnapshot && this.isValidRange) {
+        await this.fetchAnalysis();
+      }
+    },
+    formatWorkoutTime(ms: number): string {
+      const d = new Date(ms);
+      return d.toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
     },
     toggleTypeFilter(act: string) {
       if (this.selectedTypes.includes(act)) {
@@ -344,5 +547,108 @@ export default defineComponent({
   .analysis-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.health-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 11px;
+  color: var(--text-2);
+  cursor: pointer;
+  padding: 0.42rem 0.65rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  user-select: none;
+}
+
+.health-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.health-subnote {
+  font-size: 10px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+
+.health-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.65rem;
+}
+
+.hk-tile {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 0.7rem;
+}
+
+.hk-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-3);
+  margin-bottom: 0.25rem;
+}
+
+.hk-val {
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.workout-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.wk-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem 0.6rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.wk-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.wk-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wk-meta {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.wk-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.gps-tag {
+  margin-left: auto;
+  color: var(--accent-text);
+  font-size: 10px;
 }
 </style>

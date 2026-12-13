@@ -1,0 +1,9 @@
+dev.kronis.watchface:xml/watch_face_shapes = 0x7f040001
+dev.kronis.watchface:xml/watch_face_info = 0x7f040000
+dev.kronis.watchface:raw/watchface = 0x7f020000
+dev.kronis.watchface:drawable/hand_hour = 0x7f010001
+dev.kronis.watchface:drawable/hand_second = 0x7f010003
+dev.kronis.watchface:drawable/hand_minute = 0x7f010002
+dev.kronis.watchface:string/app_name = 0x7f030000
+dev.kronis.watchface:drawable/preview_circular = 0x7f010004
+dev.kronis.watchface:drawable/dial_bg = 0x7f010000

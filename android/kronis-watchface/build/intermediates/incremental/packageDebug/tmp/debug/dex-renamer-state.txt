@@ -1,0 +1,4 @@
+#Sun Dec 13 13:39:05 IST 2026
+base.0=/home/spandan/Projects/kronis/android/kronis-watchface/build/intermediates/dex/debug/mergeProjectDexDebug/0/classes.dex
+path.0=0/classes.dex
+renamed.0=classes.dex

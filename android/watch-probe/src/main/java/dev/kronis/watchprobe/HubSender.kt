@@ -126,11 +126,11 @@ object HubSender {
 
     private fun readAck(input: BufferedInputStream): String {
         val baos = ByteArrayOutputStream()
-        val buf = ByteArray(256)
+        val buf = ByteArray(1024)
         var read: Int
         while (input.read(buf).also { read = it } != -1) {
             baos.write(buf, 0, read)
-            if (baos.size() >= 1024) break
+            if (baos.size() >= 131_072) break
         }
         return baos.toString(StandardCharsets.UTF_8.name())
     }

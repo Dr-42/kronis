@@ -23,6 +23,14 @@
         android:label="@string/app_name"
         android:theme="@android:style/Theme.DeviceDefault">
 
+        <meta-data
+            android:name="com.google.android.wearable.standalone"
+            android:value="true" />
+
+        <uses-library
+            android:name="com.google.android.wearable"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -44,5 +52,81 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="health|location" />
+
+        <service
+            android:name=".KronisActiveBlockComplicationService"
+            android:exported="true"
+            android:label="Kronis Active Block"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LONG_TEXT,SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
+                android:value="dev.kronis.watchface" />
+        </service>
+
+        <service
+            android:name=".KronisFitnessComplicationService"
+            android:exported="true"
+            android:label="Kronis Energy &amp; Zone"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT,RANGED_VALUE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
+                android:value="dev.kronis.watchface" />
+        </service>
+
+        <service
+            android:name=".KronisHeartRateComplicationService"
+            android:exported="true"
+            android:label="Kronis Heart Rate"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
+                android:value="dev.kronis.watchface" />
+        </service>
+
+        <service
+            android:name=".KronisTimelineRingComplicationService"
+            android:exported="true"
+            android:label="Kronis 24h Double-Lap Timeline"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SMALL_IMAGE,PHOTO_IMAGE,SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
+                android:value="dev.kronis.watchface" />
+        </service>
     </application>
 </manifest>

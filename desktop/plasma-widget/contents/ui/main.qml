@@ -9,6 +9,8 @@ PlasmoidItem {
     id: root
 
     Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
+    switchWidth: 220
+    switchHeight: 220
 
     readonly property string apiBase: "http://127.0.0.1:11214"
     property bool isOnline: false
@@ -27,6 +29,8 @@ PlasmoidItem {
     property double windowEndMs: 0
     property double sunriseFrac: 6.25 / 24.0
     property double sunsetFrac: 17.75 / 24.0
+    property string sunriseLabel: "06:15"
+    property string sunsetLabel: "17:45"
     property var arcBlocks: []
     property var graphBreakdown: []
     property var graphDays: []
@@ -109,12 +113,22 @@ PlasmoidItem {
         windowEndMs = typeof data.window_end_ms === "number" ? data.window_end_ms : 0;
         if (typeof data.sunrise_frac === "number") sunriseFrac = data.sunrise_frac;
         if (typeof data.sunset_frac === "number") sunsetFrac = data.sunset_frac;
+        if (data.sunrise_label) sunriseLabel = data.sunrise_label;
+        if (data.sunset_label) sunsetLabel = data.sunset_label;
         arcBlocks = data.arc_blocks || [];
         graphBreakdown = data.graph_breakdown || [];
         graphDays = data.graph_days || [];
         updateElapsed();
         if (typeof arcCanvas !== "undefined") arcCanvas.requestPaint();
-        if (typeof graphCanvas !== "undefined") graphCanvas.requestPaint();
+        if (typeof graphTrendCanvas !== "undefined") graphTrendCanvas.requestPaint();
+    }
+
+    function maxWeekDayMs() {
+        var m = 3600000;
+        for (var i = 0; i < graphDays.length; i++) {
+            if ((graphDays[i].total_ms || 0) > m) m = graphDays[i].total_ms;
+        }
+        return m;
     }
 
     function formatShortHours(ms) {
@@ -248,10 +262,10 @@ PlasmoidItem {
 
     fullRepresentation: Rectangle {
         id: card
-        Layout.minimumWidth: 310
-        Layout.minimumHeight: 420
-        Layout.preferredWidth: 376
-        Layout.preferredHeight: 515
+        Layout.minimumWidth: 260
+        Layout.minimumHeight: 280
+        Layout.preferredWidth: 380
+        Layout.preferredHeight: 590
 
         radius: 12
         color: "#f00d1015"
@@ -390,275 +404,336 @@ PlasmoidItem {
                 }
             }
 
-            // 24h Circadian Arc & 7-Day Activity Graph
-            RowLayout {
+            // 24h Circadian Arc Card (full-width semicircle + real Sun/Moon markers)
+            Rectangle {
                 visible: root.isOnline
                 Layout.fillWidth: true
-                spacing: 8
+                Layout.preferredHeight: 146
+                radius: 8
+                color: "#14161e"
+                border.width: 1
+                border.color: "#252734"
 
-                // Circadian Arc card
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 132
-                    radius: 8
-                    color: "#14161e"
-                    border.width: 1
-                    border.color: "#252734"
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 9
+                    spacing: 2
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 8
-                        spacing: 2
-
-                        RowLayout {
+                    RowLayout {
+                        Layout.fillWidth: true
+                        PlasmaComponents.Label {
+                            text: "24H CIRCADIAN ARC"
+                            color: "#7a7a8c"
+                            font.family: "Azeret Mono"
+                            font.pixelSize: 9
+                            font.letterSpacing: 1.0
                             Layout.fillWidth: true
-                            PlasmaComponents.Label {
-                                text: "24H ARC"
-                                color: "#7a7a8c"
-                                font.family: "Azeret Mono"
-                                font.pixelSize: 8
-                                font.letterSpacing: 1.0
-                                Layout.fillWidth: true
-                            }
-                            PlasmaComponents.Label {
-                                text: "☀ 06:15"
-                                color: "#f59e0b"
-                                font.family: "Azeret Mono"
-                                font.pixelSize: 8
-                            }
                         }
+                        PlasmaComponents.Label {
+                            text: "☀ " + root.sunriseLabel + " · ☾ " + root.sunsetLabel
+                            color: "#f59e0b"
+                            font.family: "Azeret Mono"
+                            font.pixelSize: 9
+                        }
+                    }
 
-                        Canvas {
-                            id: arcCanvas
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            onPaint: {
-                                var ctx = getContext("2d");
-                                ctx.clearRect(0, 0, width, height);
-                                if (width <= 20 || height <= 20) return;
+                    Canvas {
+                        id: arcCanvas
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        renderStrategy: Canvas.Cooperative
+                        onWidthChanged: requestPaint()
+                        onHeightChanged: requestPaint()
+                        onVisibleChanged: if (visible) requestPaint()
+                        onAvailableChanged: if (available) requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            if (width <= 20 || height <= 20) return;
 
-                                var cx = width / 2;
-                                var cy = height - 12;
-                                var r = Math.min(width / 2 - 18, height - 26);
-                                if (r < 18) return;
+                            var cx = width / 2;
+                            var cy = height - 12;
+                            var r = Math.min(width / 2 - 26, height - 28);
+                            if (r < 22) return;
 
-                                // Base obsidian track
+                            // Base obsidian 24h track
+                            ctx.beginPath();
+                            ctx.arc(cx, cy, r, Math.PI, 2 * Math.PI, false);
+                            ctx.strokeStyle = "#262836";
+                            ctx.lineWidth = 10;
+                            ctx.lineCap = "butt";
+                            ctx.stroke();
+
+                            // Contiguous blocks on today's arc
+                            var nowSynced = Date.now() + root.clockOffsetMs;
+                            var span = root.windowEndMs - root.windowStartMs;
+                            if (span > 0 && root.arcBlocks) {
+                                for (var i = 0; i < root.arcBlocks.length; i++) {
+                                    var b = root.arcBlocks[i];
+                                    var rawEnd = b.end_ms ? b.end_ms : nowSynced;
+                                    var s = Math.max(b.start_ms, root.windowStartMs);
+                                    var e = Math.min(rawEnd, root.windowEndMs);
+                                    if (e <= s) continue;
+                                    var startAng = Math.PI + ((s - root.windowStartMs) / span) * Math.PI;
+                                    var endAng = Math.PI + ((e - root.windowStartMs) / span) * Math.PI;
+                                    if (endAng - startAng < 0.015) endAng = startAng + 0.015;
+                                    ctx.beginPath();
+                                    ctx.arc(cx, cy, r, startAng, endAng, false);
+                                    ctx.strokeStyle = b.color_hex || "#6c63ff";
+                                    ctx.lineWidth = b.end_ms ? 10 : 12.5;
+                                    ctx.stroke();
+                                }
+                            }
+
+                            // 6-hour ticks
+                            var labels = ["00", "06", "12", "18", "24"];
+                            ctx.font = "9px monospace";
+                            ctx.textAlign = "center";
+                            ctx.textBaseline = "middle";
+                            for (var t = 0; t <= 4; t++) {
+                                var theta = Math.PI + (t / 4) * Math.PI;
                                 ctx.beginPath();
-                                ctx.arc(cx, cy, r, Math.PI, 2 * Math.PI, false);
-                                ctx.strokeStyle = "#262836";
-                                ctx.lineWidth = 8.5;
-                                ctx.lineCap = "butt";
+                                ctx.arc(cx + (r + 10) * Math.cos(theta), cy + (r + 10) * Math.sin(theta), t % 2 === 0 ? 1.8 : 1.2, 0, 2 * Math.PI);
+                                ctx.fillStyle = t % 2 === 0 ? "#e2e2ea" : "#7a7a8c";
+                                ctx.fill();
+
+                                var lx = cx + (r + 18) * Math.cos(theta);
+                                var ly = cy + (r + 18) * Math.sin(theta);
+                                ctx.fillStyle = "#7a7a8c";
+                                ctx.fillText(labels[t], lx, ly);
+                            }
+
+                            // Crisp Sunrise (Sun with rays) badge on outer ring
+                            var sunRiseAng = Math.PI + root.sunriseFrac * Math.PI;
+                            var srx = cx + (r + 18) * Math.cos(sunRiseAng);
+                            var sry = cy + (r + 18) * Math.sin(sunRiseAng);
+                            ctx.beginPath();
+                            ctx.arc(srx, sry, 6.5, 0, 2 * Math.PI);
+                            ctx.fillStyle = "#14161e";
+                            ctx.fill();
+                            ctx.strokeStyle = "#3a3d52";
+                            ctx.lineWidth = 1;
+                            ctx.stroke();
+                            ctx.beginPath();
+                            ctx.arc(srx, sry, 2.7, 0, 2 * Math.PI);
+                            ctx.fillStyle = "#f59e0b";
+                            ctx.fill();
+                            ctx.strokeStyle = "#f59e0b";
+                            ctx.lineWidth = 1;
+                            for (var ray = 0; ray < 6; ray++) {
+                                var ra = ray * Math.PI / 3;
+                                ctx.beginPath();
+                                ctx.moveTo(srx + 3.6 * Math.cos(ra), sry + 3.6 * Math.sin(ra));
+                                ctx.lineTo(srx + 5.2 * Math.cos(ra), sry + 5.2 * Math.sin(ra));
+                                ctx.stroke();
+                            }
+
+                            // Crisp Sunset (Moon crescent) badge on outer ring
+                            var sunSetAng = Math.PI + root.sunsetFrac * Math.PI;
+                            var ssx = cx + (r + 18) * Math.cos(sunSetAng);
+                            var ssy = cy + (r + 18) * Math.sin(sunSetAng);
+                            ctx.beginPath();
+                            ctx.arc(ssx, ssy, 6.5, 0, 2 * Math.PI);
+                            ctx.fillStyle = "#14161e";
+                            ctx.fill();
+                            ctx.strokeStyle = "#3a3d52";
+                            ctx.lineWidth = 1;
+                            ctx.stroke();
+                            ctx.beginPath();
+                            ctx.arc(ssx, ssy, 3.3, 0, 2 * Math.PI);
+                            ctx.fillStyle = "#fb7185";
+                            ctx.fill();
+                            ctx.beginPath();
+                            ctx.arc(ssx + 1.8, ssy - 1.2, 2.7, 0, 2 * Math.PI);
+                            ctx.fillStyle = "#14161e";
+                            ctx.fill();
+
+                            // Live NOW pointer
+                            if (span > 0 && nowSynced >= root.windowStartMs && nowSynced <= root.windowEndMs) {
+                                var nowAng = Math.PI + ((nowSynced - root.windowStartMs) / span) * Math.PI;
+                                var ix = cx + (r - 10) * Math.cos(nowAng);
+                                var iy = cy + (r - 10) * Math.sin(nowAng);
+                                var ox = cx + (r + 9) * Math.cos(nowAng);
+                                var oy = cy + (r + 9) * Math.sin(nowAng);
+                                ctx.beginPath();
+                                ctx.moveTo(ix, iy);
+                                ctx.lineTo(ox, oy);
+                                ctx.strokeStyle = "#a49fff";
+                                ctx.lineWidth = 2.0;
                                 ctx.stroke();
 
-                                // Contiguous blocks on today's arc
-                                var nowSynced = Date.now() + root.clockOffsetMs;
-                                var span = root.windowEndMs - root.windowStartMs;
-                                if (span > 0 && root.arcBlocks) {
-                                    for (var i = 0; i < root.arcBlocks.length; i++) {
-                                        var b = root.arcBlocks[i];
-                                        var rawEnd = b.end_ms ? b.end_ms : nowSynced;
-                                        var s = Math.max(b.start_ms, root.windowStartMs);
-                                        var e = Math.min(rawEnd, root.windowEndMs);
-                                        if (e <= s) continue;
-                                        var startAng = Math.PI + ((s - root.windowStartMs) / span) * Math.PI;
-                                        var endAng = Math.PI + ((e - root.windowStartMs) / span) * Math.PI;
-                                        if (endAng - startAng < 0.015) endAng = startAng + 0.015;
-                                        ctx.beginPath();
-                                        ctx.arc(cx, cy, r, startAng, endAng, false);
-                                        ctx.strokeStyle = b.color_hex || "#6c63ff";
-                                        ctx.lineWidth = b.end_ms ? 8.5 : 10.5;
-                                        ctx.stroke();
-                                    }
-                                }
-
-                                // 6-hour ticks
-                                var labels = ["00", "06", "12", "18", "24"];
-                                ctx.font = "8px monospace";
-                                ctx.textAlign = "center";
-                                ctx.textBaseline = "middle";
-                                for (var t = 0; t <= 4; t++) {
-                                    var theta = Math.PI + (t / 4) * Math.PI;
-                                    var tx = cx + (r + 10) * Math.cos(theta);
-                                    var ty = cy + (r + 10) * Math.sin(theta);
-                                    ctx.fillStyle = "#7a7a8c";
-                                    ctx.fillText(labels[t], tx, ty);
-                                }
-
-                                // Sunrise & Sunset markers
-                                var sunRiseAng = Math.PI + root.sunriseFrac * Math.PI;
                                 ctx.beginPath();
-                                ctx.arc(cx + (r - 8) * Math.cos(sunRiseAng), cy + (r - 8) * Math.sin(sunRiseAng), 2.3, 0, 2 * Math.PI);
-                                ctx.fillStyle = "#f59e0b";
+                                ctx.arc(ox, oy, 3.0, 0, 2 * Math.PI);
+                                ctx.fillStyle = "#c4b5fd";
                                 ctx.fill();
-
-                                var sunSetAng = Math.PI + root.sunsetFrac * Math.PI;
-                                ctx.beginPath();
-                                ctx.arc(cx + (r - 8) * Math.cos(sunSetAng), cy + (r - 8) * Math.sin(sunSetAng), 2.3, 0, 2 * Math.PI);
-                                ctx.fillStyle = "#fb7185";
-                                ctx.fill();
-
-                                // Live NOW pointer
-                                if (span > 0 && nowSynced >= root.windowStartMs && nowSynced <= root.windowEndMs) {
-                                    var nowAng = Math.PI + ((nowSynced - root.windowStartMs) / span) * Math.PI;
-                                    var ix = cx + (r - 7) * Math.cos(nowAng);
-                                    var iy = cy + (r - 7) * Math.sin(nowAng);
-                                    var ox = cx + (r + 6) * Math.cos(nowAng);
-                                    var oy = cy + (r + 6) * Math.sin(nowAng);
-                                    ctx.beginPath();
-                                    ctx.moveTo(ix, iy);
-                                    ctx.lineTo(ox, oy);
-                                    ctx.strokeStyle = "#a49fff";
-                                    ctx.lineWidth = 1.8;
-                                    ctx.stroke();
-
-                                    ctx.beginPath();
-                                    ctx.arc(ox, oy, 2.5, 0, 2 * Math.PI);
-                                    ctx.fillStyle = "#c4b5fd";
-                                    ctx.fill();
-                                }
-
-                                // Center today label
-                                ctx.fillStyle = "#9494a8";
-                                ctx.font = "bold 9px monospace";
-                                ctx.fillText(root.activeBlock ? root.activeBlock.title : "Idle", cx, cy - 6);
                             }
+
+                            // Center label inside arc
+                            ctx.fillStyle = "#cbd5e1";
+                            ctx.font = "bold 10px monospace";
+                            ctx.fillText(root.activeBlock ? root.activeBlock.title : "Idle", cx, cy - 6);
                         }
                     }
                 }
+            }
 
-                // 7-Day Activity Graph card
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 132
-                    radius: 8
-                    color: "#14161e"
-                    border.width: 1
-                    border.color: "#252734"
+            // 7-Day Activity Graph Card (native QML stacked bars + trend overlay)
+            Rectangle {
+                visible: root.isOnline
+                Layout.fillWidth: true
+                Layout.preferredHeight: 118
+                radius: 8
+                color: "#14161e"
+                border.width: 1
+                border.color: "#252734"
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 8
-                        spacing: 2
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 9
+                    spacing: 4
 
-                        RowLayout {
+                    RowLayout {
+                        Layout.fillWidth: true
+                        PlasmaComponents.Label {
+                            text: "7D ACTIVITY GRAPH"
+                            color: "#7a7a8c"
+                            font.family: "Azeret Mono"
+                            font.pixelSize: 9
+                            font.letterSpacing: 1.0
                             Layout.fillWidth: true
-                            PlasmaComponents.Label {
-                                text: "7D GRAPH"
-                                color: "#7a7a8c"
-                                font.family: "Azeret Mono"
-                                font.pixelSize: 8
-                                font.letterSpacing: 1.0
-                                Layout.fillWidth: true
-                            }
-                            PlasmaComponents.Label {
-                                text: root.totalWeekHoursText()
-                                color: "#a49fff"
-                                font.family: "Azeret Mono"
-                                font.pixelSize: 8
+                        }
+                        PlasmaComponents.Label {
+                            text: root.totalWeekHoursText()
+                            color: "#a49fff"
+                            font.family: "Azeret Mono"
+                            font.pixelSize: 9
+                        }
+                    }
+
+                    Item {
+                        id: barsHost
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            y: parent.height * 0.28
+                            height: 1
+                            color: "#1f2230"
+                        }
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            y: parent.height * 0.56
+                            height: 1
+                            color: "#1f2230"
+                        }
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.bottomMargin: 13
+                            spacing: 6
+
+                            Repeater {
+                                model: root.graphDays
+                                delegate: Item {
+                                    required property var modelData
+                                    required property int index
+                                    width: (barsHost.width - (Math.max(1, root.graphDays.length) - 1) * 6) / Math.max(1, root.graphDays.length)
+                                    height: parent.height
+
+                                    Column {
+                                        anchors.bottom: parent.bottom
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        width: Math.min(24, parent.width * 0.72)
+
+                                        Repeater {
+                                            model: modelData.segments || []
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                width: parent.width
+                                                height: Math.max(2, (modelData.duration_ms / root.maxWeekDayMs()) * (barsHost.height - 16))
+                                                color: modelData.color_hex || "#6c63ff"
+                                                radius: 2
+                                            }
+                                        }
+                                    }
+
+                                    PlasmaComponents.Label {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        anchors.top: parent.bottom
+                                        anchors.topMargin: 2
+                                        text: (modelData.day_label || "").substring(0, 2)
+                                        color: index === root.graphDays.length - 1 ? "#e2e2ea" : "#6b6b80"
+                                        font.family: "Azeret Mono"
+                                        font.pixelSize: 8
+                                    }
+                                }
                             }
                         }
 
                         Canvas {
-                            id: graphCanvas
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
+                            id: graphTrendCanvas
+                            anchors.fill: parent
+                            anchors.bottomMargin: 13
+                            renderStrategy: Canvas.Cooperative
+                            onWidthChanged: requestPaint()
+                            onHeightChanged: requestPaint()
+                            onVisibleChanged: if (visible) requestPaint()
+                            onAvailableChanged: if (available) requestPaint()
                             onPaint: {
                                 var ctx = getContext("2d");
                                 ctx.clearRect(0, 0, width, height);
-                                if (width <= 20 || height <= 20) return;
-
                                 var days = root.graphDays || [];
-                                if (days.length === 0) return;
-
-                                var padB = 14;
-                                var padT = 8;
-                                var plotH = height - padB - padT;
-                                var maxMs = 3600000;
+                                if (width <= 20 || height <= 12 || days.length < 2) return;
+                                var maxMs = root.maxWeekDayMs();
+                                var colW = (width - (days.length - 1) * 6) / days.length;
+                                var pts = [];
                                 for (var i = 0; i < days.length; i++) {
-                                    if ((days[i].total_ms || 0) > maxMs) maxMs = days[i].total_ms;
+                                    var cx = i * (colW + 6) + colW / 2;
+                                    var ratio = (days[i].total_ms || 0) / maxMs;
+                                    var cy = Math.max(3, height - ratio * (height - 4));
+                                    pts.push({ x: cx, y: cy });
                                 }
-
-                                // Subtle horizontal grid lines
-                                ctx.strokeStyle = "rgba(255,255,255,0.06)";
-                                ctx.lineWidth = 1;
-                                for (var g = 1; g <= 2; g++) {
-                                    var gy = padT + plotH * (g / 3);
+                                ctx.beginPath();
+                                ctx.moveTo(pts[0].x, pts[0].y);
+                                for (var p = 1; p < pts.length; p++) {
+                                    ctx.lineTo(pts[p].x, pts[p].y);
+                                }
+                                ctx.strokeStyle = "#a49fff";
+                                ctx.lineWidth = 1.6;
+                                ctx.stroke();
+                                for (var q = 0; q < pts.length; q++) {
                                     ctx.beginPath();
-                                    ctx.moveTo(2, gy);
-                                    ctx.lineTo(width - 2, gy);
-                                    ctx.stroke();
-                                }
-
-                                var colW = (width - 8) / days.length;
-                                var barW = Math.max(6, colW * 0.56);
-                                var trendPts = [];
-
-                                for (var d = 0; d < days.length; d++) {
-                                    var day = days[d];
-                                    var x = 4 + d * colW + (colW - barW) / 2;
-                                    var yCursor = padT + plotH;
-                                    var segs = day.segments || [];
-                                    for (var s = 0; s < segs.length; s++) {
-                                        var seg = segs[s];
-                                        var h = (seg.duration_ms / maxMs) * plotH;
-                                        if (h < 1) continue;
-                                        ctx.fillStyle = seg.color_hex || "#6c63ff";
-                                        ctx.fillRect(x, yCursor - h, barW, h);
-                                        yCursor -= h;
-                                    }
-                                    trendPts.push({ x: x + barW / 2, y: yCursor });
-
-                                    // Day initial under bar
-                                    ctx.fillStyle = d === days.length - 1 ? "#e2e2ea" : "#6b6b80";
-                                    ctx.font = "8px monospace";
-                                    ctx.textAlign = "center";
-                                    ctx.textBaseline = "bottom";
-                                    var lbl = (day.day_label || "").substring(0, 2);
-                                    ctx.fillText(lbl, x + barW / 2, height - 1);
-                                }
-
-                                // Smooth total trend line overlay
-                                if (trendPts.length > 1) {
-                                    ctx.beginPath();
-                                    ctx.moveTo(trendPts[0].x, trendPts[0].y);
-                                    for (var p = 1; p < trendPts.length; p++) {
-                                        ctx.lineTo(trendPts[p].x, trendPts[p].y);
-                                    }
-                                    ctx.strokeStyle = "#a49fff";
-                                    ctx.lineWidth = 1.4;
-                                    ctx.stroke();
-
-                                    for (var q = 0; q < trendPts.length; q++) {
-                                        ctx.beginPath();
-                                        ctx.arc(trendPts[q].x, trendPts[q].y, 2, 0, 2 * Math.PI);
-                                        ctx.fillStyle = "#e2e2ea";
-                                        ctx.fill();
-                                    }
+                                    ctx.arc(pts[q].x, pts[q].y, 2.2, 0, 2 * Math.PI);
+                                    ctx.fillStyle = "#e2e2ea";
+                                    ctx.fill();
                                 }
                             }
                         }
+                    }
 
-                        // Compact breakdown pills
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Repeater {
-                                model: (root.graphBreakdown || []).slice(0, 3)
-                                delegate: RowLayout {
-                                    required property var modelData
-                                    spacing: 3
-                                    Rectangle {
-                                        width: 6
-                                        height: 6
-                                        radius: 3
-                                        color: modelData.color_hex
-                                    }
-                                    PlasmaComponents.Label {
-                                        text: root.formatShortHours(modelData.duration_ms)
-                                        color: "#9494a8"
-                                        font.family: "Azeret Mono"
-                                        font.pixelSize: 8
-                                    }
+                    // Breakdown strip
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Repeater {
+                            model: (root.graphBreakdown || []).slice(0, 4)
+                            delegate: RowLayout {
+                                required property var modelData
+                                spacing: 4
+                                Rectangle {
+                                    width: 7
+                                    height: 7
+                                    radius: 3.5
+                                    color: modelData.color_hex
+                                }
+                                PlasmaComponents.Label {
+                                    text: modelData.label + " " + root.formatShortHours(modelData.duration_ms)
+                                    color: "#9494a8"
+                                    font.family: "Azeret Mono"
+                                    font.pixelSize: 8
                                 }
                             }
                         }

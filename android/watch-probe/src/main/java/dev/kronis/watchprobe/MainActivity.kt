@@ -144,6 +144,13 @@ class MainActivity : Activity() {
         scroll.post { scroll.scrollTo(0, 0) }
         refreshStatus(CollectorService.isRunning)
         handleLaunchIntent(intent)
+        if (!CollectorService.isRunning &&
+            checkSelfPermission(Manifest.permission.BODY_SENSORS) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED &&
+            intent?.extras?.getBoolean("stop", false) != true
+        ) {
+            startCollectorService()
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {

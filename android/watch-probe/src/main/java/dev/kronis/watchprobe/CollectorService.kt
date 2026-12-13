@@ -50,7 +50,7 @@ class CollectorService : Service(), SensorEventListener {
         private const val FLUSH_INTERVAL_ACTIVE_MS = 30_000L
         private const val FLUSH_INTERVAL_IDLE_MS = 120_000L
         private const val FLUSH_BACKOFF_MS = 60_000L
-        private const val HR_SAMPLE_WINDOW_MS = 12_000L
+        private const val HR_SAMPLE_WINDOW_MS = 25_000L
         private const val HR_CYCLE_INTERVAL_MS = 180_000L
         private const val SENSOR_FIFO_IMU_US = 15_000_000 // 15s hardware sensor FIFO batch
         private const val SENSOR_FIFO_LOW_US = 30_000_000 // 30s hardware sensor FIFO batch
@@ -98,6 +98,14 @@ class CollectorService : Service(), SensorEventListener {
     private var locationManager: LocationManager? = null
     private var lastBatterySentPct: Int = -1
     private var lastBatterySentPlugged: Int = -1
+    @Volatile
+    private var lastHrBpm: Double = 0.0
+    @Volatile
+    private var lastStepCounterVal: Float = -1f
+    @Volatile
+    private var pendingStepsDelta: Long = 0L
+    @Volatile
+    private var latestHubReply: JSONObject? = null
 
     private val watchLocationListener = LocationListener { loc: Location ->
         val ev = JSONObject().apply {
@@ -156,6 +164,17 @@ class CollectorService : Service(), SensorEventListener {
             if (pctInt == lastBatterySentPct && plugged == lastBatterySentPlugged) return
             lastBatterySentPct = pctInt
             lastBatterySentPlugged = plugged
+            if (pctInt >= 0) {
+                WatchFaceState.updateFromCollector(
+                    context = this@CollectorService,
+                    hrBpm = lastHrBpm.takeIf { it > 0.0 },
+                    batteryPct = pctInt,
+                    localStepsDelta = 0L,
+                    gpsMode = currentGpsMode(),
+                    syncOk = latestHubReply != null,
+                    hubReply = null
+                )
+            }
 
             val ev = JSONObject().apply {
                 put("ts_ms", System.currentTimeMillis())
@@ -282,8 +301,8 @@ class CollectorService : Service(), SensorEventListener {
         updateHighPowerSensorState()
         registerSystemReceivers()
 
-        flushHandler?.postDelayed(flushRunnable, FLUSH_INTERVAL_ACTIVE_MS)
-        flushHandler?.postDelayed(hrStartRunnable, 3_000L)
+        flushHandler?.postDelayed(flushRunnable, 3_000L)
+        flushHandler?.postDelayed(hrStartRunnable, 2_000L)
         Log.i(TAG, "Low-power collector started (activeSensors=$activeSensorsCount, charging=$isCharging)")
     }
 
@@ -404,7 +423,7 @@ class CollectorService : Service(), SensorEventListener {
         if (!isRunning || isOffBody || isCharging || hrActive) return
         val handler = sensorHandler ?: return
         val hrSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE) ?: return
-        if (sensorManager.registerListener(this, hrSensor, SensorManager.SENSOR_DELAY_NORMAL, 5_000_000, handler)) {
+        if (sensorManager.registerListener(this, hrSensor, SensorManager.SENSOR_DELAY_NORMAL, 0, handler)) {
             hrActive = true
             flushHandler?.removeCallbacks(hrStopRunnable)
             flushHandler?.postDelayed(hrStopRunnable, HR_SAMPLE_WINDOW_MS)
@@ -486,6 +505,26 @@ class CollectorService : Service(), SensorEventListener {
                 isOffBody = offBodyNow
                 updateHighPowerSensorState()
             }
+        } else if (kind == "heart_rate" && event.values.isNotEmpty()) {
+            val hr = event.values[0].toDouble()
+            if (hr > 0.0) {
+                lastHrBpm = hr
+                WatchFaceState.updateFromCollector(
+                    context = this,
+                    hrBpm = hr,
+                    batteryPct = lastBatterySentPct.takeIf { it >= 0 },
+                    localStepsDelta = 0L,
+                    gpsMode = currentGpsMode(),
+                    syncOk = latestHubReply != null,
+                    hubReply = null
+                )
+            }
+        } else if (kind == "steps" && event.values.isNotEmpty()) {
+            val total = event.values[0]
+            if (lastStepCounterVal >= 0f && total > lastStepCounterVal) {
+                pendingStepsDelta += (total - lastStepCounterVal).toLong()
+            }
+            lastStepCounterVal = total
         }
 
         val obj = JSONObject().apply {
@@ -538,14 +577,35 @@ class CollectorService : Service(), SensorEventListener {
                 if (!ack.ok) {
                     requeueFront(batch)
                     Log.w(TAG, "Flush failed; requeued ${batch.size} events (queue=${queueSize()})")
+                    WatchFaceState.updateFromCollector(
+                        context = this,
+                        hrBpm = lastHrBpm.takeIf { it > 0.0 },
+                        batteryPct = lastBatterySentPct.takeIf { it >= 0 },
+                        localStepsDelta = pendingStepsDelta,
+                        gpsMode = currentGpsMode(),
+                        syncOk = false,
+                        hubReply = null
+                    )
+                    pendingStepsDelta = 0L
                     return false
                 }
                 anyOk = true
                 latestAlert = ack.alertJson
             }
             if (anyOk) {
+                latestHubReply = latestAlert
                 updateWatchGpsPolicy(latestAlert)
                 handleHubAlert(latestAlert)
+                WatchFaceState.updateFromCollector(
+                    context = this,
+                    hrBpm = lastHrBpm.takeIf { it > 0.0 },
+                    batteryPct = lastBatterySentPct.takeIf { it >= 0 },
+                    localStepsDelta = pendingStepsDelta,
+                    gpsMode = currentGpsMode(),
+                    syncOk = true,
+                    hubReply = latestAlert
+                )
+                pendingStepsDelta = 0L
             }
             return true
         } finally {
@@ -555,6 +615,18 @@ class CollectorService : Service(), SensorEventListener {
                 }
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun currentGpsMode(): String {
+        val staticZone = latestHubReply?.optString("static_zone", "") ?: ""
+        val gpsSuppressed = latestHubReply?.optBoolean("gps_suppressed", false) ?: false
+        return when {
+            isCharging -> "charging"
+            gpsSuppressed && staticZone.isNotEmpty() -> staticZone
+            gpsActive -> "watch_gps"
+            latestHubReply?.optBoolean("phone_gps_active", false) == true -> "phone_gps"
+            else -> "standby"
         }
     }
 

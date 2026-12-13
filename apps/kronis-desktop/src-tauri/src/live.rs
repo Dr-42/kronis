@@ -23,8 +23,8 @@ use kronis_sync::{
     pubkey_hex, serve_sync, sync_bidirectional_shared, Space, SpaceKind, SyncServerState,
 };
 use kronis_telemetry_hub::{
-    clear_pending_alert, handle_connection, write_hub_hint, write_pending_alert, HubGpsHint,
-    PendingBlockAlert, TelemetryBatch, TelemetryEvent as HubEvent,
+    clear_pending_alert, handle_connection, write_hub_hint, write_pending_alert, HubArcSpan,
+    HubGpsHint, PendingBlockAlert, TelemetryBatch, TelemetryEvent as HubEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -37,6 +37,7 @@ use tokio::{
 
 use crate::{
     commands::{human_activity_label, resolve_inference_in_db},
+    sun::{cached_sun_hours_or_fallback, refresh_sun_cache},
     theme::{load_mesh_config_file, load_settings_file, save_settings_file, StaticSafeZone},
 };
 
@@ -115,6 +116,8 @@ pub struct WidgetStatusResponse {
     pub window_end_ms: i64,
     pub sunrise_frac: f64,
     pub sunset_frac: f64,
+    pub sunrise_label: String,
+    pub sunset_label: String,
     pub arc_blocks: Vec<WidgetArcSegment>,
     pub graph_breakdown: Vec<WidgetGraphSlice>,
     pub graph_days: Vec<WidgetDayBar>,
@@ -994,14 +997,116 @@ impl LiveRuntime {
             );
         }
 
+        let now = now_ms();
         let last_phone_ms = *self.last_phone_gps_ms.lock().await;
-        let phone_gps_active = workout_active && !gps_suppressed && (now_ms() - last_phone_ms < 25_000);
+        let phone_gps_active =
+            workout_active && !gps_suppressed && (now - last_phone_ms < 25_000);
+
+        let today = Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let midnight_naive = today.and_hms_opt(0, 0, 0).unwrap_or_default();
+        let day_start_ms = Local
+            .from_local_datetime(&midnight_naive)
+            .single()
+            .or_else(|| Local.from_local_datetime(&midnight_naive).earliest())
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or_else(|| now - (now % 86_400_000));
+        let day_end_ms = day_start_ms + 86_400_000;
+        let yesterday_start_ms = day_start_ms - 86_400_000;
+        let rolling_start_ms = now - 86_400_000;
+        let day_span = (day_end_ms - day_start_ms).max(1) as f64;
+        let latest_hr_bpm = self.status.lock().await.latest_hr_bpm;
+
+        let (daily_health, rolling_blocks, type_colors) = {
+            let db = self.db.lock().await;
+            let health = db.get_or_default_daily_health(&space, &today_str);
+            let blocks = db
+                .query_timeblocks_overlapping(rolling_start_ms, now.max(day_end_ms), &space)
+                .unwrap_or_default();
+            let mut colors: HashMap<String, String> = HashMap::new();
+            if let Ok(nodes) = db.list_nodes_by_kind("ActivityType", &space) {
+                for n in nodes {
+                    if let Ok(p) = serde_json::from_value::<ActivityTypePayload>(n.payload) {
+                        colors.insert(p.name, p.color_hex);
+                    }
+                }
+            }
+            (health, blocks, colors)
+        };
+        let sun = cached_sun_hours_or_fallback();
+        let sunrise_frac = ((sun.sunrise_ms - day_start_ms) as f64 / day_span).clamp(0.0, 1.0);
+        let sunset_frac = ((sun.sunset_ms - day_start_ms) as f64 / day_span).clamp(0.0, 1.0);
+
+        let mut arc_summary: Vec<HubArcSpan> = Vec::new();
+        for b in rolling_blocks {
+            let color = type_colors
+                .get(&b.payload.activity_type)
+                .cloned()
+                .unwrap_or_else(|| "#6c63ff".to_string());
+            let b_start = b.payload.start_ms.max(rolling_start_ms);
+            let b_end = b.payload.end_ms.unwrap_or(now).min(day_end_ms);
+            if b_end <= b_start {
+                continue;
+            }
+            // Yesterday portion within last 24h [now - 24h .. today_00:00]
+            if b_start < day_start_ms {
+                let ps = b_start.max(yesterday_start_ms);
+                let pe = b_end.min(day_start_ms);
+                if pe > ps {
+                    arc_summary.push(HubArcSpan {
+                        s: ((ps - yesterday_start_ms) as f64 / day_span).clamp(0.0, 1.0),
+                        e: ((pe - yesterday_start_ms) as f64 / day_span).clamp(0.0, 1.0),
+                        c: color.clone(),
+                        active: false,
+                        past: true,
+                    });
+                }
+            }
+            // Today portion [today_00:00 .. now]
+            if b_end > day_start_ms {
+                let ts = b_start.max(day_start_ms);
+                let te = b_end.min(day_end_ms);
+                if te > ts {
+                    arc_summary.push(HubArcSpan {
+                        s: ((ts - day_start_ms) as f64 / day_span).clamp(0.0, 1.0),
+                        e: ((te - day_start_ms) as f64 / day_span).clamp(0.0, 1.0),
+                        c: color,
+                        active: b.payload.end_ms.is_none(),
+                        past: false,
+                    });
+                }
+            }
+        }
+
+        let (active_title, active_color, active_start_ms) = match active_tb {
+            Some(ref tb) => (
+                Some(tb.payload.title.clone()),
+                Some(
+                    type_colors
+                        .get(&tb.payload.activity_type)
+                        .cloned()
+                        .unwrap_or_else(|| "#6c63ff".to_string()),
+                ),
+                Some(tb.payload.start_ms),
+            ),
+            None => (None, None, None),
+        };
+
         let hint = HubGpsHint {
             workout_active,
             phone_gps_active,
             gps_suppressed: gps_suppressed || !gps_enabled,
             static_zone,
             phone_gps_last_ms: last_phone_ms,
+            active_title,
+            active_color,
+            active_start_ms,
+            daily_steps: daily_health.steps,
+            daily_kcal: daily_health.active_kcal,
+            latest_hr_bpm,
+            sunrise_frac,
+            sunset_frac,
+            arc_summary,
         };
         let _ = write_hub_hint(&self.data_dir, &hint);
     }
@@ -1605,6 +1710,11 @@ impl LiveRuntime {
             })
             .collect();
 
+        let sun = cached_sun_hours_or_fallback();
+        let day_span = (window_end_ms - window_start_ms).max(1) as f64;
+        let sunrise_frac = ((sun.sunrise_ms - window_start_ms) as f64 / day_span).clamp(0.0, 1.0);
+        let sunset_frac = ((sun.sunset_ms - window_start_ms) as f64 / day_span).clamp(0.0, 1.0);
+
         WidgetStatusResponse {
             online: true,
             now_ms: now,
@@ -1622,8 +1732,10 @@ impl LiveRuntime {
             quick_labels,
             window_start_ms,
             window_end_ms,
-            sunrise_frac: 6.25 / 24.0,
-            sunset_frac: 17.75 / 24.0,
+            sunrise_frac,
+            sunset_frac,
+            sunrise_label: sun.sunrise_label,
+            sunset_label: sun.sunset_label,
             arc_blocks,
             graph_breakdown,
             graph_days,
@@ -1643,6 +1755,12 @@ pub fn spawn_background_services(
     runtime: Arc<LiveRuntime>,
     signing_key: Arc<SigningKey>,
 ) {
+    let init_rt = runtime.clone();
+    tokio::spawn(async move {
+        let _ = refresh_sun_cache().await;
+        init_rt.refresh_gps_hub_hint().await;
+    });
+
     let hub_rt = runtime.clone();
     tokio::spawn(async move {
         let cfg = load_mesh_config_file(&hub_rt.data_dir);

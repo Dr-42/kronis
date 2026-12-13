@@ -132,6 +132,17 @@ pub fn read_pending_alert(data_dir: &Path) -> Option<PendingBlockAlert> {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HubArcSpan {
+    pub s: f64,
+    pub e: f64,
+    pub c: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub past: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct HubGpsHint {
     pub workout_active: bool,
     pub phone_gps_active: bool,
@@ -140,6 +151,24 @@ pub struct HubGpsHint {
     pub static_zone: Option<String>,
     #[serde(default)]
     pub phone_gps_last_ms: i64,
+    #[serde(default)]
+    pub active_title: Option<String>,
+    #[serde(default)]
+    pub active_color: Option<String>,
+    #[serde(default)]
+    pub active_start_ms: Option<i64>,
+    #[serde(default)]
+    pub daily_steps: u64,
+    #[serde(default)]
+    pub daily_kcal: f64,
+    #[serde(default)]
+    pub latest_hr_bpm: Option<f64>,
+    #[serde(default)]
+    pub sunrise_frac: f64,
+    #[serde(default)]
+    pub sunset_frac: f64,
+    #[serde(default)]
+    pub arc_summary: Vec<HubArcSpan>,
 }
 
 pub fn hub_hint_path(data_dir: &Path) -> PathBuf {
@@ -437,6 +466,36 @@ pub async fn handle_connection(
                 "phone_gps_last_ms".to_string(),
                 Value::Number(serde_json::Number::from(hint.phone_gps_last_ms)),
             );
+            if let Some(title) = hint.active_title {
+                obj.insert("active_title".to_string(), Value::String(title));
+            }
+            if let Some(color) = hint.active_color {
+                obj.insert("active_color".to_string(), Value::String(color));
+            }
+            if let Some(start_ms) = hint.active_start_ms {
+                obj.insert(
+                    "active_start_ms".to_string(),
+                    Value::Number(serde_json::Number::from(start_ms)),
+                );
+            }
+            obj.insert(
+                "daily_steps".to_string(),
+                Value::Number(serde_json::Number::from(hint.daily_steps)),
+            );
+            if let Some(kcal_num) = serde_json::Number::from_f64(hint.daily_kcal) {
+                obj.insert("daily_kcal".to_string(), Value::Number(kcal_num));
+            }
+            if let Some(sr) = serde_json::Number::from_f64(hint.sunrise_frac) {
+                obj.insert("sunrise_frac".to_string(), Value::Number(sr));
+            }
+            if let Some(ss) = serde_json::Number::from_f64(hint.sunset_frac) {
+                obj.insert("sunset_frac".to_string(), Value::Number(ss));
+            }
+            if !hint.arc_summary.is_empty()
+                && let Ok(arr) = serde_json::to_value(hint.arc_summary)
+            {
+                obj.insert("arc_summary".to_string(), arr);
+            }
         }
         if let Ok(reply_json) = serde_json::to_string(&Value::Object(obj)) {
             write_reply(&mut stream, &format!("ok {reply_json}")).await;

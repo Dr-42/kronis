@@ -1,0 +1,11 @@
+R_DEF: Internal format may change without notice
+local
+drawable dial_bg
+drawable hand_hour
+drawable hand_minute
+drawable hand_second
+drawable preview_circular
+raw watchface
+string app_name
+xml watch_face_info
+xml watch_face_shapes

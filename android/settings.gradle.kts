@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "kronis-android"
-include(":watch-probe")
+include(":watch-probe", ":kronis-watchface")

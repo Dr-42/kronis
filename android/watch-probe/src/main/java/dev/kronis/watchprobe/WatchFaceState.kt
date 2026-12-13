@@ -1,0 +1,284 @@
+package dev.kronis.watchprobe
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.os.BatteryManager
+import androidx.wear.watchface.complications.datasource.ComplicationDataSourceUpdateRequester
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+data class WatchArcSpan(
+    val startFrac: Float,
+    val endFrac: Float,
+    val colorHex: String,
+    val isActive: Boolean,
+    val isPast: Boolean = false
+)
+
+data class WatchFaceSnapshot(
+    val activeTitle: String,
+    val activeColorHex: String,
+    val activeStartMs: Long,
+    val dailySteps: Long,
+    val dailyKcal: Double,
+    val hrBpm: Double,
+    val batteryPct: Int,
+    val gpsMode: String,
+    val staticZone: String,
+    val pendingAlertTitle: String,
+    val syncOk: Boolean,
+    val sunriseFrac: Float,
+    val sunsetFrac: Float,
+    val arcSpans: List<WatchArcSpan>,
+    val updatedAtMs: Long
+)
+
+object WatchFaceState {
+    private const val PREFS = "kronis_watchface_state"
+    private const val KEY_JSON = "snapshot_json"
+    const val ACTION_WATCHFACE_UPDATE = "dev.kronis.watchprobe.WATCHFACE_UPDATE"
+
+    private val syncExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var lastHubPullAttemptMs: Long = 0L
+
+    fun load(context: Context): WatchFaceSnapshot {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_JSON, null)
+        if (raw.isNullOrEmpty()) {
+            return WatchFaceSnapshot(
+                activeTitle = "Kronis Ready",
+                activeColorHex = "#6C63FF",
+                activeStartMs = 0L,
+                dailySteps = 0L,
+                dailyKcal = 0.0,
+                hrBpm = 0.0,
+                batteryPct = readDeviceBattery(context),
+                gpsMode = "idle",
+                staticZone = "",
+                pendingAlertTitle = "",
+                syncOk = false,
+                sunriseFrac = 6.25f / 24f,
+                sunsetFrac = 17.75f / 24f,
+                arcSpans = emptyList(),
+                updatedAtMs = 0L
+            )
+        }
+        return try {
+            val obj = JSONObject(raw)
+            val spans = mutableListOf<WatchArcSpan>()
+            val arr = obj.optJSONArray("arc_spans")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    spans.add(
+                        WatchArcSpan(
+                            startFrac = item.optDouble("s", 0.0).toFloat(),
+                            endFrac = item.optDouble("e", 0.0).toFloat(),
+                            colorHex = item.optString("c", "#6C63FF"),
+                            isActive = item.optBoolean("active", false),
+                            isPast = item.optBoolean("past", false)
+                        )
+                    )
+                }
+            }
+            val savedBat = obj.optInt("battery_pct", -1)
+            WatchFaceSnapshot(
+                activeTitle = obj.optString("active_title", "Kronis Ready"),
+                activeColorHex = obj.optString("active_color", "#6C63FF"),
+                activeStartMs = obj.optLong("active_start_ms", 0L),
+                dailySteps = obj.optLong("daily_steps", 0L),
+                dailyKcal = obj.optDouble("daily_kcal", 0.0),
+                hrBpm = obj.optDouble("hr_bpm", 0.0),
+                batteryPct = if (savedBat >= 0) savedBat else readDeviceBattery(context),
+                gpsMode = obj.optString("gps_mode", "idle"),
+                staticZone = obj.optString("static_zone", ""),
+                pendingAlertTitle = obj.optString("pending_alert_title", ""),
+                syncOk = obj.optBoolean("sync_ok", false),
+                sunriseFrac = obj.optDouble("sunrise_frac", 6.25 / 24.0).toFloat(),
+                sunsetFrac = obj.optDouble("sunset_frac", 17.75 / 24.0).toFloat(),
+                arcSpans = spans,
+                updatedAtMs = obj.optLong("updated_at_ms", 0L)
+            )
+        } catch (_: Exception) {
+            WatchFaceSnapshot(
+                activeTitle = "Kronis",
+                activeColorHex = "#6C63FF",
+                activeStartMs = 0L,
+                dailySteps = 0L,
+                dailyKcal = 0.0,
+                hrBpm = 0.0,
+                batteryPct = readDeviceBattery(context),
+                gpsMode = "idle",
+                staticZone = "",
+                pendingAlertTitle = "",
+                syncOk = false,
+                sunriseFrac = 6.25f / 24f,
+                sunsetFrac = 17.75f / 24f,
+                arcSpans = emptyList(),
+                updatedAtMs = 0L
+            )
+        }
+    }
+
+    /**
+     * Fetches the current WatchFaceSnapshot cleanly off the caller thread, pulling a fresh
+     * Hub hint envelope from :11210 if local state is missing or older than 45s.
+     */
+    fun loadFreshAsync(context: Context, onReady: (WatchFaceSnapshot) -> Unit) {
+        val appCtx = context.applicationContext
+        val current = load(appCtx)
+        val now = System.currentTimeMillis()
+        val isStale = current.updatedAtMs == 0L ||
+            (now - current.updatedAtMs) > 45_000L ||
+            current.arcSpans.isEmpty() ||
+            current.hrBpm <= 0.0
+
+        if (!isStale || (now - lastHubPullAttemptMs) < 12_000L) {
+            onReady(current)
+            return
+        }
+
+        lastHubPullAttemptMs = now
+        syncExecutor.execute {
+            val snap = try {
+                val cfg = HubConfig.load(appCtx)
+                val ping = JSONObject().apply {
+                    put("ts_ms", System.currentTimeMillis())
+                    put("kind", "watchface_ping")
+                    put("value", 1.0)
+                }
+                val ack = HubSender.sendEventsWithAck(cfg, listOf(ping))
+                if (ack.ok && ack.alertJson != null) {
+                    updateFromCollector(
+                        context = appCtx,
+                        hrBpm = null,
+                        batteryPct = readDeviceBattery(appCtx).takeIf { it >= 0 },
+                        localStepsDelta = 0L,
+                        gpsMode = if (ack.alertJson.optBoolean("gps_suppressed", false)) {
+                            ack.alertJson.optString("static_zone", "static").ifEmpty { "static" }
+                        } else if (ack.alertJson.optBoolean("phone_gps_active", false)) {
+                            "phone_gps"
+                        } else {
+                            "sync"
+                        },
+                        syncOk = true,
+                        hubReply = ack.alertJson,
+                        broadcastComplications = false
+                    )
+                    load(appCtx)
+                } else {
+                    current
+                }
+            } catch (_: Exception) {
+                current
+            }
+            onReady(snap)
+        }
+    }
+
+    fun updateFromCollector(
+        context: Context,
+        hrBpm: Double?,
+        batteryPct: Int?,
+        localStepsDelta: Long,
+        gpsMode: String,
+        syncOk: Boolean,
+        hubReply: JSONObject?,
+        broadcastComplications: Boolean = true
+    ) {
+        val current = load(context)
+        val arr = hubReply?.optJSONArray("arc_summary")
+        val nextJson = JSONObject().apply {
+            val activeTitle = hubReply?.optString("active_title", "")?.ifEmpty { current.activeTitle }
+                ?: current.activeTitle
+            val activeColor = hubReply?.optString("active_color", "")?.ifEmpty { current.activeColorHex }
+                ?: current.activeColorHex
+            val activeStart = hubReply?.optLong("active_start_ms", current.activeStartMs)
+                ?: current.activeStartMs
+
+            val hubSteps = hubReply?.optLong("daily_steps", -1L) ?: -1L
+            val nextSteps = if (hubSteps >= 0L) hubSteps else (current.dailySteps + localStepsDelta)
+            val hubKcal = hubReply?.optDouble("daily_kcal", -1.0) ?: -1.0
+            val nextKcal = if (hubKcal >= 0.0) hubKcal else current.dailyKcal
+            val hubHr = hubReply?.optDouble("latest_hr_bpm", 0.0) ?: 0.0
+            val nextHr = when {
+                hrBpm != null && hrBpm > 0.0 -> hrBpm
+                hubHr > 0.0 -> hubHr
+                else -> current.hrBpm
+            }
+
+            put("active_title", activeTitle)
+            put("active_color", activeColor)
+            put("active_start_ms", activeStart)
+            put("daily_steps", nextSteps)
+            put("daily_kcal", nextKcal)
+            put("hr_bpm", nextHr)
+            put("battery_pct", batteryPct ?: current.batteryPct)
+            put("gps_mode", gpsMode)
+            put("static_zone", hubReply?.optString("static_zone", "") ?: current.staticZone)
+            val alertTitle = hubReply?.optString("inference_id", "")?.let { inf ->
+                if (inf.isNotEmpty()) hubReply.optString("title", hubReply.optString("label", "")) else ""
+            } ?: ""
+            put("pending_alert_title", alertTitle)
+            put("sync_ok", syncOk)
+            val sr = hubReply?.optDouble("sunrise_frac", -1.0) ?: -1.0
+            val ss = hubReply?.optDouble("sunset_frac", -1.0) ?: -1.0
+            put("sunrise_frac", if (sr in 0.0..1.0) sr else current.sunriseFrac.toDouble())
+            put("sunset_frac", if (ss in 0.0..1.0) ss else current.sunsetFrac.toDouble())
+
+            if (arr != null && arr.length() > 0) {
+                put("arc_spans", arr)
+            } else {
+                val kept = JSONArray()
+                for (sp in current.arcSpans) {
+                    kept.put(JSONObject().apply {
+                        put("s", sp.startFrac.toDouble())
+                        put("e", sp.endFrac.toDouble())
+                        put("c", sp.colorHex)
+                        put("active", sp.isActive)
+                        put("past", sp.isPast)
+                    })
+                }
+                put("arc_spans", kept)
+            }
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_JSON, nextJson.toString())
+            .apply()
+
+        if (!broadcastComplications) return
+
+        context.sendBroadcast(
+            Intent(ACTION_WATCHFACE_UPDATE).setPackage(context.packageName)
+        )
+        for (cls in listOf(
+            KronisActiveBlockComplicationService::class.java,
+            KronisFitnessComplicationService::class.java,
+            KronisHeartRateComplicationService::class.java,
+            KronisTimelineRingComplicationService::class.java
+        )) {
+            try {
+                ComplicationDataSourceUpdateRequester.create(
+                    context,
+                    ComponentName(context, cls)
+                ).requestUpdateAll()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readDeviceBattery(context: Context): Int {
+        return try {
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 } ?: -1
+        } catch (_: Exception) {
+            -1
+        }
+    }
+}

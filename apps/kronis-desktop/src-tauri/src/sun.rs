@@ -1,3 +1,4 @@
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
@@ -140,10 +141,33 @@ async fn fetch_sun_hours_online() -> Result<SunHoursDto, String> {
     })
 }
 
+static SUN_CACHE: OnceLock<Mutex<(String, SunHoursDto)>> = OnceLock::new();
+
+pub fn cached_sun_hours_or_fallback() -> SunHoursDto {
+    let today_key = Local::now().date_naive().format("%Y-%m-%d").to_string();
+    if let Some(lock) = SUN_CACHE.get()
+        && let Ok(guard) = lock.lock()
+        && guard.0 == today_key
+    {
+        return guard.1.clone();
+    }
+    fallback_sun_hours()
+}
+
+pub async fn refresh_sun_cache() -> SunHoursDto {
+    let today_key = Local::now().date_naive().format("%Y-%m-%d").to_string();
+    let dto = match fetch_sun_hours_online().await {
+        Ok(dto) => dto,
+        Err(_) => fallback_sun_hours(),
+    };
+    let lock = SUN_CACHE.get_or_init(|| Mutex::new((today_key.clone(), dto.clone())));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (today_key, dto.clone());
+    }
+    dto
+}
+
 #[tauri::command]
 pub async fn get_sun_hours() -> Result<SunHoursDto, String> {
-    match fetch_sun_hours_online().await {
-        Ok(dto) => Ok(dto),
-        Err(_) => Ok(fallback_sun_hours()),
-    }
+    Ok(refresh_sun_cache().await)
 }
