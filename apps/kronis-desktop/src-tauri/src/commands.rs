@@ -23,6 +23,7 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
 use crate::{
+    auth::PendingOAuthSession,
     health_analytics::{
         build_health_telemetry_series_from_data, extract_route_hr_points, HealthTelemetrySeriesDto,
     },
@@ -43,6 +44,8 @@ pub struct AppState {
     pub space: Arc<Mutex<String>>,
     pub live: Arc<LiveRuntime>,
     pub daemon_managed: bool,
+    pub pending_oauth: Arc<Mutex<Option<PendingOAuthSession>>>,
+    pub device_unlocked: Arc<Mutex<bool>>,
 }
 
 async fn daemon_request_json<T: serde::de::DeserializeOwned>(
@@ -1030,6 +1033,7 @@ pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettingsDto, String> {
+    let prev_settings = load_settings_file(&state.data_dir);
     let clean = AppSettingsDto {
         owner: if settings.owner.trim().is_empty() {
             "dr42".to_string()
@@ -1088,6 +1092,16 @@ pub async fn save_settings(
             .filter(|m| !m.is_empty())
             .or_else(|| Some("laya-onnx".to_string())),
         watch_menu_mode: normalize_watch_menu_mode(&settings.watch_menu_mode),
+        oauth_client_id: settings
+            .oauth_client_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(prev_settings.oauth_client_id),
+        oauth_client_secret: settings
+            .oauth_client_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(prev_settings.oauth_client_secret),
     };
     save_settings_file(&state.data_dir, &clean)?;
 

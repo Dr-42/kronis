@@ -12,8 +12,11 @@ pub use identity::{
 };
 pub use oauth::{
     account_from_id_token, account_from_sub, build_pkce_auth_url, decode_id_token_claims,
-    exchange_code_for_account, load_or_create_offline_account, GoogleClaims, LocalAccount,
-    OAuthConfig, PkceAuthRequest,
+    exchange_code_for_account, issue_session_token, load_or_create_offline_account,
+    oauth_credentials_from_env, owner_handle_for_user_hash, random_salt_hex,
+    salted_secret_hash_hex, space_id_for_user_hash, verify_salted_secret_hash,
+    verify_session_token, AccountRegistry, GoogleClaims, LocalAccount, OAuthConfig,
+    PkceAuthRequest,
 };
 pub use protocol::{
     handle_sync_connection, pull_from_peer, read_frame, serve_sync, sync_bidirectional,

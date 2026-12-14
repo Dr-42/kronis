@@ -21,7 +21,8 @@ use kronis_core::{
     MicroLabelPayload, Node, RoutePoint,
 };
 use kronis_sync::{
-    pubkey_hex, serve_sync, sync_bidirectional_shared, Space, SpaceKind, SyncServerState,
+    owner_handle_for_user_hash, pubkey_hex, serve_sync, sync_bidirectional_shared,
+    AccountRegistry, Space, SpaceKind, SyncServerState,
 };
 use kronis_telemetry_hub::{
     clear_pending_alert, handle_connection, write_hub_hint, write_pending_alert, HubArcSpan,
@@ -335,20 +336,46 @@ impl LiveRuntime {
         let cfg = load_mesh_config_file(&self.data_dir);
         let owner_name = self.owner.lock().await.clone();
         let space_name = self.space.lock().await.clone();
+        let owner_pk = pubkey_hex(&self.signing_key.verifying_key());
+
         sync_state
             .register_space(
                 Space {
                     id: space_name.clone(),
-                    name: space_name,
+                    name: space_name.clone(),
                     kind: SpaceKind::Private,
                     owner_user_hash: owner_name,
-                    owner_pubkey_hex: pubkey_hex(&self.signing_key.verifying_key()),
-                    member_pubkeys: cfg.trusted_pubkeys,
+                    owner_pubkey_hex: owner_pk.clone(),
+                    member_pubkeys: cfg.trusted_pubkeys.clone(),
                 },
                 vec![],
                 Some(self.db.clone()),
             )
             .await;
+
+        // Multi-user isolation: register every locally linked Google/offline user space separately.
+        if let Ok(reg) = AccountRegistry::load(&self.data_dir.join("accounts.json")) {
+            for acc in reg.accounts {
+                if acc.space_id == space_name {
+                    continue;
+                }
+                let user_owner = owner_handle_for_user_hash(&acc.user_hash);
+                sync_state
+                    .register_space(
+                        Space {
+                            id: acc.space_id.clone(),
+                            name: acc.space_id,
+                            kind: SpaceKind::Private,
+                            owner_user_hash: user_owner,
+                            owner_pubkey_hex: owner_pk.clone(),
+                            member_pubkeys: cfg.trusted_pubkeys.clone(),
+                        },
+                        vec![],
+                        Some(self.db.clone()),
+                    )
+                    .await;
+            }
+        }
     }
 
     pub async fn touch_device_presence(
@@ -2375,6 +2402,13 @@ async fn handle_widget_http(
             }
         }
         "/reload" => {
+            let reloaded_settings = load_settings_file(&runtime.data_dir);
+            {
+                *runtime.owner.lock().await = reloaded_settings.owner.clone();
+                *runtime.space.lock().await = reloaded_settings.space.clone();
+                let db = runtime.db.lock().await;
+                let _ = db.seed_day_one(&reloaded_settings.owner, &reloaded_settings.space);
+            }
             runtime.refresh_space_authorization().await;
             let _ = runtime.evaluate_priority_alert().await;
             runtime.refresh_gps_hub_hint().await;

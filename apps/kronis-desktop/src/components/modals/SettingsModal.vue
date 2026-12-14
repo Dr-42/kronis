@@ -79,6 +79,108 @@
 
       <div class="divider"></div>
 
+      <div ref="securitySection" class="security-section">
+        <div class="security-head">
+          <div>
+            <div class="section-label">App Lock Security</div>
+            <p class="import-hint" style="margin: 0.2rem 0 0 0">
+              Stored locally per device (does not sync across devices).
+            </p>
+          </div>
+          <span class="badge badge-accent">{{ lockState.mode.toUpperCase() }}</span>
+        </div>
+
+        <div class="lock-mode-pills">
+          <button
+            v-for="opt in lockModeOptions"
+            :key="opt.id"
+            type="button"
+            class="btn btn-sm"
+            :class="selectedLockMode === opt.id ? 'btn-primary' : ''"
+            :disabled="opt.id === 'biometrics' && !effectiveBiometricsAvailable"
+            @click="selectLockMode(opt.id)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+
+        <p v-if="!effectiveBiometricsAvailable" class="import-hint" style="margin-top: 0.35rem">
+          {{ lockState.biometrics_label }}
+        </p>
+
+        <div v-if="selectedLockMode === 'none'" class="lock-config-box">
+          <p class="import-hint" style="margin: 0">
+            App opens immediately without asking for credentials on this device.
+          </p>
+          <button
+            v-if="lockState.mode !== 'none'"
+            type="button"
+            class="btn btn-danger btn-sm"
+            :disabled="lockSaving"
+            @click="saveLockConfig('none', null)"
+          >
+            {{ lockSaving ? 'Saving...' : 'Disable App Lock' }}
+          </button>
+        </div>
+
+        <div v-else-if="selectedLockMode === 'password'" class="lock-config-box">
+          <input
+            type="password"
+            v-model="newLockPassword"
+            placeholder="New password (min 4 chars)"
+            autocomplete="new-password"
+          />
+          <input
+            type="password"
+            v-model="confirmLockPassword"
+            placeholder="Confirm password"
+            autocomplete="new-password"
+          />
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="lockSaving || newLockPassword.length < 4"
+            @click="savePasswordLock"
+          >
+            {{ lockSaving ? 'Saving...' : 'Enable Password Lock' }}
+          </button>
+        </div>
+
+        <div v-else-if="selectedLockMode === 'pattern'" class="lock-config-box">
+          <pattern-pad
+            hint="Draw new unlock pattern (4+ dots)"
+            @update="newLockPattern = $event"
+          />
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="lockSaving || !patternReady"
+            @click="saveLockConfig('pattern', newLockPattern)"
+          >
+            {{ lockSaving ? 'Saving...' : 'Enable Pattern Lock' }}
+          </button>
+        </div>
+
+        <div v-else-if="selectedLockMode === 'biometrics'" class="lock-config-box">
+          <p class="import-hint" style="margin: 0">
+            Uses {{ lockState.biometrics_label }} before opening Kronis on this device.
+          </p>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="lockSaving || !effectiveBiometricsAvailable"
+            @click="saveLockConfig('biometrics', null)"
+          >
+            {{ lockSaving ? 'Saving...' : 'Enable Biometric Lock' }}
+          </button>
+        </div>
+
+        <p v-if="lockNotice" class="import-result">{{ lockNotice }}</p>
+        <p v-if="lockError" class="import-error">{{ lockError }}</p>
+      </div>
+
+      <div class="divider"></div>
+
       <details class="legacy-details">
         <summary class="section-label" style="cursor: pointer">Optional: Import Legacy time-scheduler Data</summary>
         <p class="import-hint" style="margin-top: 0.5rem">
@@ -112,15 +214,28 @@
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue';
+import { defineComponent, type PropType } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import CustomDropdown, { DropdownOption } from '../inputs/CustomDropdown.vue';
-import { AppSettingsDto, ImportReportDto, formatError } from '../../types';
+import PatternPad from '../security/PatternPad.vue';
+import {
+  AppSettingsDto,
+  DeviceLockMode,
+  DeviceLockStateDto,
+  ImportReportDto,
+  formatError,
+} from '../../types';
 
 export default defineComponent({
   name: 'SettingsModal',
-  components: { CustomDropdown },
-  emits: ['close', 'saved', 'imported'],
+  components: { CustomDropdown, PatternPad },
+  props: {
+    initialSection: {
+      type: String as PropType<'general' | 'security'>,
+      default: 'general',
+    },
+  },
+  emits: ['close', 'saved', 'imported', 'lockUpdated'],
   data() {
     return {
       form: {
@@ -142,6 +257,26 @@ export default defineComponent({
       importing: false,
       importResult: '',
       localError: '',
+      lockState: {
+        mode: 'none',
+        locked: false,
+        biometrics_available: false,
+        biometrics_label: 'Checking device biometrics...',
+        updated_at_ms: 0,
+      } as DeviceLockStateDto,
+      selectedLockMode: 'none' as DeviceLockMode,
+      newLockPassword: '',
+      confirmLockPassword: '',
+      newLockPattern: '',
+      lockSaving: false,
+      lockNotice: '',
+      lockError: '',
+      lockModeOptions: [
+        { id: 'none', label: 'None' },
+        { id: 'password', label: 'Password' },
+        { id: 'pattern', label: 'Pattern' },
+        { id: 'biometrics', label: 'Biometrics' },
+      ] as { id: DeviceLockMode; label: string }[],
       aiBackendOptions: [
         { value: 'system_one_http', label: 'system_one_http (default)', meta: 'Stage-1 clusters + Laya ONNX System-1' },
         { value: 'pattern_fusion', label: 'pattern_fusion', meta: 'Offline Stage-1 clusters + rule fallback' },
@@ -162,7 +297,65 @@ export default defineComponent({
       ] as DropdownOption[],
     };
   },
+  computed: {
+    effectiveBiometricsAvailable(): boolean {
+      const bridge = window.KronisAndroidSecurity;
+      if (bridge && typeof bridge.isBiometricAvailable === 'function') {
+        try {
+          return Boolean(bridge.isBiometricAvailable());
+        } catch {
+          return this.lockState.biometrics_available;
+        }
+      }
+      return this.lockState.biometrics_available;
+    },
+    patternReady(): boolean {
+      const parts = this.newLockPattern.split('-').filter(Boolean);
+      return parts.length >= 4;
+    },
+  },
   methods: {
+    selectLockMode(mode: DeviceLockMode) {
+      this.selectedLockMode = mode;
+      this.lockNotice = '';
+      this.lockError = '';
+    },
+    async savePasswordLock() {
+      if (this.newLockPassword.length < 4) {
+        this.lockError = 'Password must be at least 4 characters';
+        return;
+      }
+      if (this.newLockPassword !== this.confirmLockPassword) {
+        this.lockError = 'Passwords do not match';
+        return;
+      }
+      await this.saveLockConfig('password', this.newLockPassword);
+    },
+    async saveLockConfig(mode: DeviceLockMode, secret: string | null) {
+      this.lockSaving = true;
+      this.lockNotice = '';
+      this.lockError = '';
+      try {
+        const next = await invoke<DeviceLockStateDto>('configure_device_lock', {
+          mode,
+          secret,
+          currentSecret: null,
+        });
+        this.lockState = next;
+        this.selectedLockMode = next.mode;
+        this.newLockPassword = '';
+        this.confirmLockPassword = '';
+        this.lockNotice =
+          next.mode === 'none'
+            ? 'App lock disabled on this device.'
+            : `Enabled ${next.mode} lock for this device.`;
+        this.$emit('lockUpdated', next);
+      } catch (e) {
+        this.lockError = formatError(e);
+      } finally {
+        this.lockSaving = false;
+      }
+    },
     async submitSettings() {
       this.saving = true;
       this.localError = '';
@@ -196,7 +389,10 @@ export default defineComponent({
   },
   async mounted() {
     try {
-      const loaded = await invoke<AppSettingsDto>('get_settings');
+      const [loaded, lock] = await Promise.all([
+        invoke<AppSettingsDto>('get_settings'),
+        invoke<DeviceLockStateDto>('get_device_lock_state'),
+      ]);
       this.form = {
         ...loaded,
         ai_backend: loaded.ai_backend || 'system_one_http',
@@ -204,6 +400,14 @@ export default defineComponent({
         system_one_model: loaded.system_one_model || 'laya-onnx',
         watch_menu_mode: loaded.watch_menu_mode || 'grid',
       };
+      this.lockState = lock;
+      this.selectedLockMode = lock.mode;
+      if (this.initialSection === 'security') {
+        this.$nextTick(() => {
+          const el = this.$refs.securitySection as HTMLElement | undefined;
+          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+      }
     } catch (e) {
       this.localError = formatError(e);
     }
@@ -243,5 +447,34 @@ export default defineComponent({
   margin-top: 0.5rem;
   font-size: 11px;
   color: var(--red);
+}
+
+.security-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.security-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.lock-mode-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.lock-config-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
 }
 </style>

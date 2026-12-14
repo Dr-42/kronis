@@ -50,6 +50,173 @@
       </div>
 
       <div class="card">
+        <div class="section-label">Account &amp; Sync Identity</div>
+        <div v-if="authState" class="account-summary-row">
+          <div class="account-summary-left">
+            <img
+              v-if="authState.active_avatar_url"
+              :src="authState.active_avatar_url"
+              alt="Profile"
+              class="mesh-avatar-img"
+              referrerpolicy="no-referrer"
+            />
+            <div v-else class="mesh-avatar-fallback">
+              {{ (authState.active_display_name || 'K').slice(0, 2).toUpperCase() }}
+            </div>
+            <div>
+              <strong>{{ authState.active_display_name }}</strong>
+              <div class="info-sub">
+                {{ authState.active_email || 'Local device profile' }}
+              </div>
+            </div>
+          </div>
+          <div class="peer-actions">
+            <button type="button" class="btn btn-primary btn-sm" @click="accountModalOpen = true">
+              Manage Accounts
+            </button>
+          </div>
+        </div>
+
+        <details class="adv-oauth-details" style="margin-top: 0.75rem">
+          <summary class="info-sub" style="cursor: pointer">
+            Advanced: Google OAuth &amp; Multi-User Space Details
+          </summary>
+
+          <div v-if="authState" class="auth-summary" style="margin-top: 0.65rem">
+            <div class="peer-main" style="flex-wrap: wrap">
+              <span class="badge" :class="authState.logged_in ? 'badge-green' : 'badge-accent'">
+                {{ authState.logged_in ? 'SIGNED IN' : 'LOCAL DEFAULT' }}
+              </span>
+              <span class="badge">space: {{ authState.active_space }}</span>
+              <span v-if="authState.active_user_hash" class="badge mono">
+                uid: {{ authState.active_user_hash.slice(0, 12) }}…
+              </span>
+            </div>
+            <p class="hub-desc" style="margin-top: 0.4rem">
+              Each Google or local user gets an isolated CRDT space (<code>u-&lt;sha256_sub&gt;</code>)
+              so multiple users can share one Kronis server/mesh without mixing personal logs.
+            </p>
+          </div>
+
+          <div class="row-input" style="margin-top: 0.55rem; margin-bottom: 0.6rem">
+            <input
+              type="text"
+              v-model="oauthClientId"
+              placeholder="Google OAuth Desktop Client ID (*.apps.googleusercontent.com)"
+            />
+            <input
+              type="password"
+              v-model="oauthClientSecret"
+              placeholder="Client Secret (optional for Desktop PKCE)"
+            />
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="authBusy || !oauthClientId.trim()"
+              @click="beginGoogleOAuth"
+            >
+              {{ authBusy ? 'Waiting...' : 'Sign in with Google' }}
+            </button>
+          </div>
+
+          <div v-if="pendingOAuthUrl || authState?.pending_auth" class="oauth-pending-box">
+            <p class="hub-desc" style="margin-bottom: 0.4rem">
+              Waiting for Google loopback callback at
+              <code>{{ pendingRedirectUri || authState?.pending_auth?.redirect_uri }}</code>.
+              <a v-if="pendingOAuthUrl" :href="pendingOAuthUrl" target="_blank" rel="noreferrer" class="oauth-link">
+                Open Consent URL ↗
+              </a>
+            </p>
+            <div class="row-input">
+              <input
+                type="text"
+                v-model="manualCallbackInput"
+                placeholder="Optional: paste callback URL or ?code=... if browser redirect didn't auto-close"
+              />
+              <button
+                type="button"
+                class="btn"
+                :disabled="authBusy || !manualCallbackInput.trim()"
+                @click="finishManualOAuth"
+              >
+                Finish Login
+              </button>
+            </div>
+          </div>
+
+          <div class="row-input" style="margin-top: 0.6rem; margin-bottom: 0.75rem">
+            <input
+              type="text"
+              v-model="newOfflineUserName"
+              placeholder="Add offline isolated user (e.g. Resident-2)"
+            />
+            <button
+              type="button"
+              class="btn"
+              :disabled="authBusy || !newOfflineUserName.trim()"
+              @click="addOfflineUser"
+            >
+              Add Local User
+            </button>
+          </div>
+
+          <div v-if="authState" class="peer-list">
+            <div class="peer-row">
+              <div class="peer-main">
+                <span class="badge">DEFAULT</span>
+                <strong>Dr-42 (Local)</strong>
+                <span class="mono peer-addr">space: private</span>
+              </div>
+              <div class="peer-actions">
+                <button
+                  v-if="authState.active_user_hash"
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="authBusy"
+                  @click="switchAccount(null)"
+                >
+                  Switch
+                </button>
+                <span v-else class="badge badge-green">ACTIVE</span>
+              </div>
+            </div>
+
+            <div v-for="acc in authState.accounts" :key="acc.user_hash" class="peer-row">
+              <div class="peer-main" style="flex-wrap: wrap">
+                <span class="badge" :class="acc.auth_provider === 'google_oauth' ? 'badge-accent' : ''">
+                  {{ acc.auth_provider === 'google_oauth' ? 'GOOGLE' : 'OFFLINE' }}
+                </span>
+                <strong>{{ acc.display_name || acc.email || acc.space_id }}</strong>
+                <span v-if="acc.email" class="info-sub">{{ acc.email }}</span>
+                <span class="mono peer-addr">space: {{ acc.space_id }}</span>
+              </div>
+              <div class="peer-actions">
+                <span v-if="acc.is_active" class="badge badge-green">ACTIVE</span>
+                <button
+                  v-else
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="authBusy"
+                  @click="switchAccount(acc.user_hash)"
+                >
+                  Switch
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  :disabled="authBusy"
+                  @click="removeAccount(acc.user_hash)"
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+          </div>
+          <p v-if="authNotice" class="save-ok">{{ authNotice }}</p>
+        </details>
+      </div>
+
+      <div class="card">
         <div class="section-label">Active Devices &amp; Notification Priority</div>
         <div v-if="meshInfo.live.devices.length === 0" class="empty-msg">
           No active devices recorded yet.
@@ -125,6 +292,12 @@
         </div>
       </div>
     </div>
+
+    <account-modal
+      v-if="accountModalOpen"
+      @close="accountModalOpen = false"
+      @updated="loadMesh"
+    />
   </div>
 </template>
 
@@ -133,14 +306,32 @@ import { defineComponent } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import ErrorDisplay from '../components/subviews/ErrorDisplay.vue';
-import { MeshInfoDto, MeshPeerDto, SyncPeerResultDto, formatError } from '../types';
+import AccountModal from '../components/modals/AccountModal.vue';
+import {
+  AuthStateDto,
+  MeshInfoDto,
+  MeshPeerDto,
+  StartOAuthResultDto,
+  SyncPeerResultDto,
+  formatError,
+} from '../types';
 
 export default defineComponent({
   name: 'Mesh',
-  components: { ErrorDisplay },
+  components: { ErrorDisplay, AccountModal },
   data() {
     return {
       meshInfo: null as MeshInfoDto | null,
+      authState: null as AuthStateDto | null,
+      accountModalOpen: false,
+      oauthClientId: '',
+      oauthClientSecret: '',
+      pendingOAuthUrl: '',
+      pendingRedirectUri: '',
+      manualCallbackInput: '',
+      newOfflineUserName: '',
+      authBusy: false,
+      authNotice: '',
       hubAddr: '0.0.0.0:11210',
       newPeerLabel: '',
       newPeerAddr: '',
@@ -154,11 +345,109 @@ export default defineComponent({
     async loadMesh() {
       this.errorText = '';
       try {
-        const info = await invoke<MeshInfoDto>('get_mesh_info');
+        const [info, auth] = await Promise.all([
+          invoke<MeshInfoDto>('get_mesh_info'),
+          invoke<AuthStateDto>('get_auth_state'),
+        ]);
         this.meshInfo = info;
         this.hubAddr = info.config.hub_addr;
+        this.authState = auth;
+        if (!this.oauthClientId && auth.oauth_client_id) {
+          this.oauthClientId = auth.oauth_client_id;
+        }
+        if (!auth.pending_auth) {
+          this.pendingOAuthUrl = '';
+          this.pendingRedirectUri = '';
+        }
       } catch (e) {
         this.errorText = formatError(e);
+      }
+    },
+    async beginGoogleOAuth() {
+      this.authBusy = true;
+      this.errorText = '';
+      this.authNotice = '';
+      try {
+        const res = await invoke<StartOAuthResultDto>('start_google_oauth', {
+          clientId: this.oauthClientId.trim() || null,
+          clientSecret: this.oauthClientSecret.trim() || null,
+          openBrowser: true,
+        });
+        this.pendingOAuthUrl = res.auth_url;
+        this.pendingRedirectUri = res.redirect_uri;
+        this.authNotice = res.browser_opened
+          ? 'Browser opened for Google Sign-In. Complete consent to switch into your isolated space.'
+          : 'Consent URL ready below; open it in a browser and paste the callback URL/code if needed.';
+        await this.loadMesh();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.authBusy = false;
+      }
+    },
+    async finishManualOAuth() {
+      this.authBusy = true;
+      this.errorText = '';
+      this.authNotice = '';
+      try {
+        this.authState = await invoke<AuthStateDto>('complete_google_oauth_manual', {
+          callbackInput: this.manualCallbackInput.trim(),
+        });
+        this.manualCallbackInput = '';
+        this.pendingOAuthUrl = '';
+        this.pendingRedirectUri = '';
+        this.authNotice = `Signed in (${this.authState.active_space}).`;
+        await this.loadMesh();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.authBusy = false;
+      }
+    },
+    async addOfflineUser() {
+      this.authBusy = true;
+      this.errorText = '';
+      this.authNotice = '';
+      try {
+        this.authState = await invoke<AuthStateDto>('create_offline_user', {
+          displayName: this.newOfflineUserName.trim(),
+          handle: null,
+        });
+        this.newOfflineUserName = '';
+        this.authNotice = `Created and switched to ${this.authState.active_space}.`;
+        await this.loadMesh();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.authBusy = false;
+      }
+    },
+    async switchAccount(userHash: string | null) {
+      this.authBusy = true;
+      this.errorText = '';
+      this.authNotice = '';
+      try {
+        this.authState = await invoke<AuthStateDto>('switch_user_account', { userHash });
+        this.authNotice = `Switched active space to ${this.authState.active_space}.`;
+        await this.loadMesh();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.authBusy = false;
+      }
+    },
+    async removeAccount(userHash: string) {
+      this.authBusy = true;
+      this.errorText = '';
+      this.authNotice = '';
+      try {
+        this.authState = await invoke<AuthStateDto>('remove_user_account', { userHash });
+        this.authNotice = 'Account removed from local registry.';
+        await this.loadMesh();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.authBusy = false;
       }
     },
     async persistConfig(nextPeers?: MeshPeerDto[]) {
@@ -342,6 +631,52 @@ export default defineComponent({
   font-size: 11px;
   color: var(--text-3);
   font-style: italic;
+}
+
+.oauth-pending-box {
+  padding: 0.65rem 0.75rem;
+  background: var(--surface-2);
+  border: 1px solid var(--accent-dim);
+  border-radius: 6px;
+}
+
+.oauth-link {
+  color: var(--accent-text);
+  margin-left: 0.4rem;
+  text-decoration: underline;
+}
+
+.account-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.account-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.mesh-avatar-img,
+.mesh-avatar-fallback {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--accent);
+}
+
+.mesh-avatar-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(124, 108, 255, 0.18);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 13px;
 }
 
 @media (max-width: 700px) {

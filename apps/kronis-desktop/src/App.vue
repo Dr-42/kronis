@@ -7,16 +7,26 @@
       :crsqliteLoaded="crsqliteLoaded"
       :owner="owner"
       :space="space"
+      :displayName="authState?.active_display_name || owner"
       @closeAside="asideOpen = false"
     />
 
     <div class="workspace">
       <navbar
         :activeTheme="activeTheme"
-        :spaceLabel="space"
+        :displayName="authState?.active_display_name || owner"
+        :email="authState?.active_email || null"
+        :avatarUrl="authState?.active_avatar_url || null"
+        :loggedIn="Boolean(authState?.logged_in)"
+        :lockMode="lockState?.mode || 'none'"
         @toggleAside="asideOpen = !asideOpen"
         @openThemeSelector="currentModal = 'theme'"
-        @openSettings="currentModal = 'settings'"
+        @openSettings="openSettingsModal('general')"
+        @openSecuritySettings="openSettingsModal('security')"
+        @openAccountModal="currentModal = 'account'"
+        @openMesh="$router.push('/mesh')"
+        @signOut="signOutAccount"
+        @lockNow="lockAppNow"
       />
 
       <error-display v-if="globalError" :errorText="globalError" @dismiss="globalError = ''" />
@@ -83,9 +93,25 @@
 
     <settings-modal
       v-if="currentModal === 'settings'"
+      :initialSection="settingsSection"
       @close="currentModal = null"
       @saved="onSettingsSaved"
       @imported="onLegacyImported"
+      @lockUpdated="onLockUpdated"
+    />
+
+    <account-modal
+      v-if="currentModal === 'account'"
+      @close="currentModal = null"
+      @updated="onAccountUpdated"
+    />
+
+    <app-lock-overlay
+      v-if="lockState && lockState.mode !== 'none' && lockState.locked"
+      :lockState="lockState"
+      :displayName="authState?.active_display_name || owner"
+      :avatarUrl="authState?.active_avatar_url || null"
+      @unlocked="onAppUnlocked"
     />
   </div>
 </template>
@@ -100,7 +126,17 @@ import Navbar from './components/subviews/Navbar.vue';
 import ErrorDisplay from './components/subviews/ErrorDisplay.vue';
 import ThemeSelectorModal from './components/modals/ThemeSelectorModal.vue';
 import SettingsModal from './components/modals/SettingsModal.vue';
-import { AppSettingsDto, BlockAlertDto, MeshInfoDto, ThemeId, formatError } from './types';
+import AccountModal from './components/modals/AccountModal.vue';
+import AppLockOverlay from './components/security/AppLockOverlay.vue';
+import {
+  AppSettingsDto,
+  AuthStateDto,
+  BlockAlertDto,
+  DeviceLockStateDto,
+  MeshInfoDto,
+  ThemeId,
+  formatError,
+} from './types';
 
 declare global {
   interface Window {
@@ -116,15 +152,20 @@ export default defineComponent({
     ErrorDisplay,
     ThemeSelectorModal,
     SettingsModal,
+    AccountModal,
+    AppLockOverlay,
   },
   data() {
     return {
       asideOpen: false,
-      currentModal: null as null | 'theme' | 'settings',
+      currentModal: null as null | 'theme' | 'settings' | 'account',
+      settingsSection: 'general' as 'general' | 'security',
       activeTheme: 'void' as ThemeId,
       crsqliteLoaded: false,
       owner: 'dr42',
       space: 'private',
+      authState: null as AuthStateDto | null,
+      lockState: null as DeviceLockStateDto | null,
       globalError: '',
       refreshKey: 0,
       pendingAlert: null as BlockAlertDto | null,
@@ -151,20 +192,55 @@ export default defineComponent({
     },
     async refreshMeta() {
       try {
-        const [info, theme] = await Promise.all([
+        const [info, theme, auth, lock] = await Promise.all([
           invoke<MeshInfoDto>('get_mesh_info'),
           invoke<ThemeId>('get_theme'),
+          invoke<AuthStateDto>('get_auth_state'),
+          invoke<DeviceLockStateDto>('get_device_lock_state'),
         ]);
         this.crsqliteLoaded = info.crsqlite_loaded;
         this.owner = info.owner;
         this.space = info.space;
         this.pendingAlert = info.live.pending_alert;
+        this.authState = auth;
+        this.lockState = lock;
         if (theme && theme !== this.activeTheme) {
           this.setDomTheme(theme);
         }
       } catch (e) {
         this.globalError = formatError(e);
       }
+    },
+    openSettingsModal(section: 'general' | 'security') {
+      this.settingsSection = section;
+      this.currentModal = 'settings';
+    },
+    async signOutAccount() {
+      try {
+        this.authState = await invoke<AuthStateDto>('switch_user_account', { userHash: null });
+        this.refreshKey += 1;
+        await this.refreshMeta();
+      } catch (e) {
+        this.globalError = formatError(e);
+      }
+    },
+    async lockAppNow() {
+      try {
+        this.lockState = await invoke<DeviceLockStateDto>('lock_app_now');
+      } catch (e) {
+        this.globalError = formatError(e);
+      }
+    },
+    onAppUnlocked(next: DeviceLockStateDto) {
+      this.lockState = next;
+    },
+    onLockUpdated(next: DeviceLockStateDto) {
+      this.lockState = next;
+    },
+    async onAccountUpdated(next: AuthStateDto) {
+      this.authState = next;
+      this.refreshKey += 1;
+      await this.refreshMeta();
     },
     async resolvePendingAlert(accept: boolean) {
       if (!this.pendingAlert) return;

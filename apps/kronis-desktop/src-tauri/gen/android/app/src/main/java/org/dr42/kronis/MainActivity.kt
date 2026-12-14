@@ -1,11 +1,18 @@
 package org.dr42.kronis
 
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.ActivityCompat
@@ -17,6 +24,18 @@ import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
   private val widgetBridgeExecutor = Executors.newSingleThreadExecutor()
+  @Volatile
+  private var tauriWebView: WebView? = null
+
+  companion object {
+    private const val REQ_CONFIRM_DEVICE_CREDENTIAL = 4201
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    tauriWebView = webView
+    webView.addJavascriptInterface(KronisAndroidSecurityBridge(), "KronisAndroidSecurity")
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
@@ -102,6 +121,111 @@ class MainActivity : TauriActivity() {
     }
     if (missing.isNotEmpty()) {
       ActivityCompat.requestPermissions(this, missing.toTypedArray(), 4200)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  @Deprecated("Deprecated in Java")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    super.onActivityResult(requestCode, resultCode, data)
+    if (requestCode == REQ_CONFIRM_DEVICE_CREDENTIAL) {
+      if (resultCode == Activity.RESULT_OK) {
+        notifyWebBiometricResult(true, "")
+      } else {
+        notifyWebBiometricResult(false, "Device authentication canceled")
+      }
+    }
+  }
+
+  private fun isNativeBiometricsAvailable(): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val bm = getSystemService(BiometricManager::class.java) ?: return false
+      val res = bm.canAuthenticate(
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+          BiometricManager.Authenticators.BIOMETRIC_WEAK or
+          BiometricManager.Authenticators.DEVICE_CREDENTIAL
+      )
+      return res == BiometricManager.BIOMETRIC_SUCCESS
+    }
+    val km = getSystemService(KeyguardManager::class.java) ?: return false
+    return km.isDeviceSecure
+  }
+
+  private fun triggerNativeBiometricPrompt(reason: String) {
+    val cleanReason = reason.ifBlank { "Unlock Kronis" }
+    runOnUiThread {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val builder = BiometricPrompt.Builder(this)
+          .setTitle("Unlock Kronis")
+          .setSubtitle(cleanReason)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          builder.setAllowedAuthenticators(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+              BiometricManager.Authenticators.BIOMETRIC_WEAK or
+              BiometricManager.Authenticators.DEVICE_CREDENTIAL
+          )
+        } else {
+          @Suppress("DEPRECATION")
+          builder.setDeviceCredentialAllowed(true)
+        }
+        val prompt = builder.build()
+        val signal = CancellationSignal()
+        prompt.authenticate(
+          signal,
+          mainExecutor,
+          object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+              super.onAuthenticationSucceeded(result)
+              notifyWebBiometricResult(true, "")
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+              super.onAuthenticationError(errorCode, errString)
+              notifyWebBiometricResult(false, errString.toString())
+            }
+
+            override fun onAuthenticationFailed() {
+              super.onAuthenticationFailed()
+              notifyWebBiometricResult(false, "Biometric mismatch")
+            }
+          }
+        )
+        return@runOnUiThread
+      }
+
+      val km = getSystemService(KeyguardManager::class.java)
+      @Suppress("DEPRECATION")
+      val confirmIntent = km?.createConfirmDeviceCredentialIntent("Unlock Kronis", cleanReason)
+      if (confirmIntent != null) {
+        @Suppress("DEPRECATION")
+        startActivityForResult(confirmIntent, REQ_CONFIRM_DEVICE_CREDENTIAL)
+      } else {
+        notifyWebBiometricResult(false, "Device lock screen is not set up")
+      }
+    }
+  }
+
+  private fun notifyWebBiometricResult(ok: Boolean, errMsg: String) {
+    val webView = tauriWebView ?: return
+    val escaped = errMsg
+      .replace("\\", "\\\\")
+      .replace("'", "\\'")
+      .replace("\n", " ")
+    webView.post {
+      webView.evaluateJavascript(
+        "window.__onKronisAndroidBiometricResult && window.__onKronisAndroidBiometricResult($ok, '$escaped')",
+        null
+      )
+    }
+  }
+
+  inner class KronisAndroidSecurityBridge {
+    @JavascriptInterface
+    fun isBiometricAvailable(): Boolean = isNativeBiometricsAvailable()
+
+    @JavascriptInterface
+    fun promptBiometricUnlock(reason: String?) {
+      triggerNativeBiometricPrompt(reason ?: "Unlock Kronis")
     }
   }
 }

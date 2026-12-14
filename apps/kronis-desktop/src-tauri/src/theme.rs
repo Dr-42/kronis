@@ -107,6 +107,10 @@ pub struct AppSettingsDto {
     pub system_one_model: Option<String>,
     #[serde(default = "default_watch_menu_mode")]
     pub watch_menu_mode: String,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
 }
 
 impl Default for AppSettingsDto {
@@ -124,6 +128,8 @@ impl Default for AppSettingsDto {
             system_one_url: default_system_one_url(),
             system_one_model: default_system_one_model(),
             watch_menu_mode: default_watch_menu_mode(),
+            oauth_client_id: None,
+            oauth_client_secret: None,
         }
     }
 }

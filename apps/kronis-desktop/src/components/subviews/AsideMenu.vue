@@ -24,7 +24,7 @@
         <span class="status-dot" :class="{ offline: !crsqliteLoaded }"></span>
         <span>{{ crsqliteLoaded ? 'cr-sqlite active' : 'local sqlite' }}</span>
       </div>
-      <div class="footer-meta">{{ owner }} · {{ space }}</div>
+      <div class="footer-meta">{{ displayName }}</div>
     </div>
   </aside>
 </template>
@@ -64,6 +64,10 @@ export default defineComponent({
     space: {
       type: String,
       default: 'private',
+    },
+    displayName: {
+      type: String,
+      default: 'Dr-42',
     },
   },
   emits: ['closeAside'],

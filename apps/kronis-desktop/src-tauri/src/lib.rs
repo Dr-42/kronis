@@ -1,6 +1,8 @@
+mod auth;
 mod commands;
 mod health_analytics;
 mod live;
+mod security;
 mod sun;
 pub mod theme;
 
@@ -191,6 +193,7 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = resolve_data_dir(&handle).map_err(std::io::Error::other)?;
+            let initial_unlocked = security::initial_unlocked_state(&data_dir);
             let core = init_shared_core(data_dir).map_err(std::io::Error::other)?;
             core.live.set_app_handle(Some(handle.clone()));
 
@@ -213,6 +216,8 @@ pub fn run() {
                 space: core.space,
                 live: core.live,
                 daemon_managed,
+                pending_oauth: Arc::new(Mutex::new(None)),
+                device_unlocked: Arc::new(Mutex::new(initial_unlocked)),
             });
             Ok(())
         })
@@ -235,6 +240,17 @@ pub fn run() {
             commands::sync_with_peer,
             commands::get_settings,
             commands::save_settings,
+            auth::get_auth_state,
+            auth::start_google_oauth,
+            auth::complete_google_oauth_manual,
+            auth::create_offline_user,
+            auth::switch_user_account,
+            auth::remove_user_account,
+            security::get_device_lock_state,
+            security::configure_device_lock,
+            security::verify_device_unlock,
+            security::complete_android_biometric_unlock,
+            security::lock_app_now,
             commands::get_fitness_snapshot,
             commands::get_health_telemetry_series,
             commands::pin_static_zone_now,

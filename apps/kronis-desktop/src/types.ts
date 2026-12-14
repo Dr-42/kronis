@@ -305,6 +305,55 @@ export interface AppSettingsDto {
   system_one_url?: string | null;
   system_one_model?: string | null;
   watch_menu_mode?: 'grid' | 'wheel' | 'list' | string;
+  oauth_client_id?: string | null;
+  oauth_client_secret?: string | null;
+}
+
+export interface AccountSummaryDto {
+  user_hash: string;
+  email: string | null;
+  display_name: string | null;
+  avatar_url: string | null;
+  auth_provider: string;
+  space_id: string;
+  created_at_ms: number;
+  is_active: boolean;
+}
+
+export interface AuthStateDto {
+  logged_in: boolean;
+  active_user_hash: string | null;
+  active_owner: string;
+  active_space: string;
+  active_email: string | null;
+  active_display_name: string;
+  active_avatar_url: string | null;
+  session_token: string | null;
+  oauth_client_id_configured: boolean;
+  oauth_client_id: string | null;
+  accounts: AccountSummaryDto[];
+  pending_auth: {
+    redirect_uri: string;
+    state: string;
+    started_at_ms: number;
+  } | null;
+}
+
+export type DeviceLockMode = 'none' | 'password' | 'pattern' | 'biometrics';
+
+export interface DeviceLockStateDto {
+  mode: DeviceLockMode;
+  locked: boolean;
+  biometrics_available: boolean;
+  biometrics_label: string;
+  updated_at_ms: number;
+}
+
+export interface StartOAuthResultDto {
+  auth_url: string;
+  redirect_uri: string;
+  state: string;
+  browser_opened: boolean;
 }
 
 export interface DailyHealthSummaryPayload {
