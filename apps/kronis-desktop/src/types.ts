@@ -1,4 +1,16 @@
-export type ThemeId = 'void' | 'plasma' | 'moss' | 'dusk' | 'paper' | 'copper';
+export type ThemeId =
+  | 'void'
+  | 'plasma'
+  | 'moss'
+  | 'dusk'
+  | 'paper'
+  | 'copper'
+  | 'abyss'
+  | 'crimson'
+  | 'nordic'
+  | 'olive'
+  | 'phosphor'
+  | 'chalk';
 
 export interface ThemeMeta {
   id: ThemeId;
@@ -14,6 +26,12 @@ export const THEME_OPTIONS: ThemeMeta[] = [
   { id: 'dusk', name: 'Dusk', bg: '#0c0812', accent: '#f59e0b' },
   { id: 'paper', name: 'Paper', bg: '#f5f0e8', accent: '#c2410c' },
   { id: 'copper', name: 'Copper', bg: '#0d0a06', accent: '#d97706' },
+  { id: 'abyss', name: 'Abyss', bg: '#050a0e', accent: '#06b6d4' },
+  { id: 'crimson', name: 'Crimson', bg: '#0e0608', accent: '#e11d48' },
+  { id: 'nordic', name: 'Nordic', bg: '#12161f', accent: '#60a5fa' },
+  { id: 'olive', name: 'Olive', bg: '#090b06', accent: '#84cc16' },
+  { id: 'phosphor', name: 'Phosphor', bg: '#050805', accent: '#10b981' },
+  { id: 'chalk', name: 'Chalk', bg: '#eef2f6', accent: '#2563eb' },
 ];
 
 export interface TimeBlockPayload {

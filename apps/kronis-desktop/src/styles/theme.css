@@ -110,6 +110,114 @@
   --red-dim: #3b1010;
 }
 
+[data-theme="abyss"] {
+  color-scheme: dark;
+  --bg: #050a0e;
+  --surface: #0a1218;
+  --surface-2: #101b24;
+  --border: #1a2a36;
+  --border-2: #243848;
+  --text: #dff2f8;
+  --text-2: #6d92a3;
+  --text-3: #42606e;
+  --accent: #06b6d4;
+  --accent-dim: #083344;
+  --accent-text: #67e8f9;
+  --green: #22c55e;
+  --red: #f87171;
+  --red-dim: #3b1010;
+}
+
+[data-theme="crimson"] {
+  color-scheme: dark;
+  --bg: #0e0608;
+  --surface: #170b0e;
+  --surface-2: #211015;
+  --border: #331820;
+  --border-2: #46212c;
+  --text: #fce7ec;
+  --text-2: #a0707c;
+  --text-3: #66424c;
+  --accent: #e11d48;
+  --accent-dim: #4c0519;
+  --accent-text: #fda4af;
+  --green: #4ade80;
+  --red: #fb7185;
+  --red-dim: #450a18;
+}
+
+[data-theme="nordic"] {
+  color-scheme: dark;
+  --bg: #12161f;
+  --surface: #191f2c;
+  --surface-2: #222a3b;
+  --border: #2c374c;
+  --border-2: #394763;
+  --text: #e5ebf5;
+  --text-2: #8898b5;
+  --text-3: #576580;
+  --accent: #60a5fa;
+  --accent-dim: #172a4f;
+  --accent-text: #bfdbfe;
+  --green: #34d399;
+  --red: #f87171;
+  --red-dim: #3f151b;
+}
+
+[data-theme="olive"] {
+  color-scheme: dark;
+  --bg: #090b06;
+  --surface: #11150c;
+  --surface-2: #191f12;
+  --border: #262e1c;
+  --border-2: #344027;
+  --text: #e5ebd8;
+  --text-2: #828e72;
+  --text-3: #505944;
+  --accent: #84cc16;
+  --accent-dim: #263b06;
+  --accent-text: #bef264;
+  --green: #4ade80;
+  --red: #ef4444;
+  --red-dim: #3b1010;
+}
+
+[data-theme="phosphor"] {
+  color-scheme: dark;
+  --bg: #050805;
+  --surface: #0b110b;
+  --surface-2: #111a11;
+  --border: #1a291a;
+  --border-2: #253b25;
+  --text: #d6f5e3;
+  --text-2: #629678;
+  --text-3: #395c48;
+  --accent: #10b981;
+  --accent-dim: #064e3b;
+  --accent-text: #6ee7b7;
+  --green: #34d399;
+  --red: #f87171;
+  --red-dim: #3b1010;
+}
+
+[data-theme="chalk"] {
+  color-scheme: light;
+  --bg: #eef2f6;
+  --surface: #ffffff;
+  --surface-2: #e4e9f0;
+  --border: #cfd8e3;
+  --border-2: #b4c0d0;
+  --text: #0f172a;
+  --text-2: #475569;
+  --text-3: #7d8da1;
+  --accent: #2563eb;
+  --accent-dim: #dbeafe;
+  --accent-text: #1d4ed8;
+  --green: #16a34a;
+  --red: #dc2626;
+  --red-dim: #fee2e2;
+}
+
 *,
 *::before,
 *::after {

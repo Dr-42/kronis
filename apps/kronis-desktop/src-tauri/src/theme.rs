@@ -3,7 +3,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-pub const VALID_THEMES: [&str; 6] = ["void", "plasma", "moss", "dusk", "paper", "copper"];
+pub const VALID_THEMES: [&str; 12] = [
+    "void",
+    "plasma",
+    "moss",
+    "dusk",
+    "paper",
+    "copper",
+    "abyss",
+    "crimson",
+    "nordic",
+    "olive",
+    "phosphor",
+    "chalk",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ThemeFile {

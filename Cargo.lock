@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "kronis-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kronis-core",
  "serde",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "kronis-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "kronis-ai",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "kronis-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "kronis-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "kronis-telemetry-hub"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
