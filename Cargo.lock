@@ -635,6 +635,7 @@ dependencies = [
 name = "kronis-ai"
 version = "0.1.1"
 dependencies = [
+ "chrono",
  "kronis-core",
  "serde",
  "serde_json",

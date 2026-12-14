@@ -132,6 +132,15 @@ pub fn read_pending_alert(data_dir: &Path) -> Option<PendingBlockAlert> {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HubWatchQuickPick {
+    pub name: String,
+    pub label: String,
+    pub color_hex: String,
+    #[serde(default)]
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct HubArcSpan {
     pub s: f64,
     pub e: f64,
@@ -169,6 +178,12 @@ pub struct HubGpsHint {
     pub sunset_frac: f64,
     #[serde(default)]
     pub arc_summary: Vec<HubArcSpan>,
+    #[serde(default)]
+    pub active_theme: Option<String>,
+    #[serde(default)]
+    pub watch_menu_mode: Option<String>,
+    #[serde(default)]
+    pub watch_quick_picks: Vec<HubWatchQuickPick>,
 }
 
 pub fn hub_hint_path(data_dir: &Path) -> PathBuf {
@@ -495,6 +510,17 @@ pub async fn handle_connection(
                 && let Ok(arr) = serde_json::to_value(hint.arc_summary)
             {
                 obj.insert("arc_summary".to_string(), arr);
+            }
+            if let Some(theme) = hint.active_theme {
+                obj.insert("active_theme".to_string(), Value::String(theme));
+            }
+            if let Some(mode) = hint.watch_menu_mode {
+                obj.insert("watch_menu_mode".to_string(), Value::String(mode));
+            }
+            if !hint.watch_quick_picks.is_empty()
+                && let Ok(arr) = serde_json::to_value(hint.watch_quick_picks)
+            {
+                obj.insert("watch_quick_picks".to_string(), arr);
             }
         }
         if let Ok(reply_json) = serde_json::to_string(&Value::Object(obj)) {

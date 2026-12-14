@@ -10,8 +10,9 @@ use std::{
 use chrono::{Local, TimeZone, Timelike};
 use ed25519_dalek::SigningKey;
 use kronis_ai::{
-    cluster_windows, extract_windows, fuse_evidence, infer_motion_pattern, ContextSignals,
-    DecisionScorer, FeedbackRecord, TelemetryEvent as AiEvent, WindowConfig,
+    build_system_one_request, evaluate_pattern_snapshot, extract_windows, load_choice_options,
+    score_decision_candidates, ContextSignals, DecisionScorer, FeedbackRecord,
+    SystemOneDecisionResponse, TelemetryEvent as AiEvent, WindowConfig,
 };
 use kronis_core::{
     fitness::{haversine_meters, is_valid_coord, is_workout_activity},
@@ -24,7 +25,7 @@ use kronis_sync::{
 };
 use kronis_telemetry_hub::{
     clear_pending_alert, handle_connection, write_hub_hint, write_pending_alert, HubArcSpan,
-    HubGpsHint, PendingBlockAlert, TelemetryBatch, TelemetryEvent as HubEvent,
+    HubGpsHint, HubWatchQuickPick, PendingBlockAlert, TelemetryBatch, TelemetryEvent as HubEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -36,16 +37,17 @@ use tokio::{
 };
 
 use crate::{
-    commands::{human_activity_label, resolve_inference_in_db},
+    commands::{collect_activity_types_with_counts, human_activity_label, resolve_inference_in_db},
     sun::{cached_sun_hours_or_fallback, refresh_sun_cache},
     theme::{
-        load_mesh_config_file, load_settings_file, resolve_effective_theme, save_settings_file,
-        StaticSafeZone,
+        default_system_one_url, load_mesh_config_file, load_settings_file, resolve_effective_theme,
+        resolve_effective_watch_menu_mode, save_settings_file, StaticSafeZone,
     },
 };
 
 const ROLLING_WINDOW_CAP: usize = 6_000;
 const INFERENCE_DEDUP_MS: i64 = 60_000;
+const STATE_HEARTBEAT_MS: i64 = 180_000;
 const PRESENCE_WRITE_THROTTLE_MS: i64 = 8_000;
 const PRIORITY_GRACE_MS: i64 = 8_000;
 const AUTO_SYNC_INTERVAL_MS: i64 = 4_000;
@@ -165,6 +167,13 @@ pub struct BlockAlertDto {
     pub first_seen_local_ms: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PatternCandidateDto {
+    pub label: String,
+    pub score: f32,
+    pub support_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveTelemetryDto {
     pub hub_running: bool,
@@ -199,6 +208,12 @@ pub struct LiveTelemetryDto {
     pub devices: Vec<DevicePresenceDto>,
     #[serde(default)]
     pub active_theme: Option<String>,
+    #[serde(default)]
+    pub active_cluster_id: Option<String>,
+    #[serde(default)]
+    pub ai_backend: Option<String>,
+    #[serde(default)]
+    pub top_pattern_matches: Vec<PatternCandidateDto>,
 }
 
 pub struct LiveRuntime {
@@ -216,12 +231,14 @@ pub struct LiveRuntime {
     file_offsets: Mutex<HashMap<PathBuf, u64>>,
     rolling_events: Mutex<VecDeque<AiEvent>>,
     last_inference_by_label: Mutex<HashMap<String, i64>>,
+    last_ai_signature: Mutex<(String, i64)>,
     presence_last_write_ms: Mutex<HashMap<String, i64>>,
     alert_first_seen_ms: Mutex<HashMap<String, i64>>,
     alert_notified_os: Mutex<HashSet<String>>,
     last_peer_sync_ms: Mutex<i64>,
     last_phone_gps_ms: Mutex<i64>,
     last_known_coord: Mutex<Option<(f64, f64, i64)>>,
+    system_one_client: reqwest::Client,
     app_handle: std::sync::Mutex<Option<AppHandle>>,
 }
 
@@ -263,12 +280,17 @@ impl LiveRuntime {
             file_offsets: Mutex::new(HashMap::new()),
             rolling_events: Mutex::new(VecDeque::with_capacity(ROLLING_WINDOW_CAP)),
             last_inference_by_label: Mutex::new(HashMap::new()),
+            last_ai_signature: Mutex::new((String::new(), 0)),
             presence_last_write_ms: Mutex::new(HashMap::new()),
             alert_first_seen_ms: Mutex::new(HashMap::new()),
             alert_notified_os: Mutex::new(HashSet::new()),
             last_peer_sync_ms: Mutex::new(0),
             last_phone_gps_ms: Mutex::new(0),
             last_known_coord: Mutex::new(None),
+            system_one_client: reqwest::Client::builder()
+                .timeout(Duration::from_millis(2_500))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             app_handle: std::sync::Mutex::new(None),
         })
     }
@@ -484,7 +506,7 @@ impl LiveRuntime {
         }
 
         let updated_inference = self
-            .evaluate_ai(ctx, force_inference || batch_count > 0)
+            .evaluate_ai(ctx, force_inference || batch_count > 0, force_inference)
             .await;
 
         let now = now_ms();
@@ -1071,7 +1093,7 @@ impl LiveRuntime {
         let day_span = (day_end_ms - day_start_ms).max(1) as f64;
         let latest_hr_bpm = self.status.lock().await.latest_hr_bpm;
 
-        let (daily_health, rolling_blocks, type_colors) = {
+        let (daily_health, rolling_blocks, type_colors, active_theme, watch_menu_mode, watch_quick_picks) = {
             let db = self.db.lock().await;
             let health = db.get_or_default_daily_health(&space, &today_str);
             let blocks = db
@@ -1085,7 +1107,21 @@ impl LiveRuntime {
                     }
                 }
             }
-            (health, blocks, colors)
+            let owner_now = self.owner.lock().await.clone();
+            let theme = Some(resolve_effective_theme(&self.data_dir, &db, &owner_now, &space));
+            let menu_mode = Some(resolve_effective_watch_menu_mode(&self.data_dir, &db));
+            let picks: Vec<HubWatchQuickPick> = collect_activity_types_with_counts(&db, &space)
+                .unwrap_or_default()
+                .into_iter()
+                .take(12)
+                .map(|(dto, count)| HubWatchQuickPick {
+                    name: dto.name,
+                    label: dto.label,
+                    color_hex: dto.color_hex,
+                    count,
+                })
+                .collect();
+            (health, blocks, colors, theme, menu_mode, picks)
         };
         let sun = cached_sun_hours_or_fallback();
         let sunrise_frac = ((sun.sunrise_ms - day_start_ms) as f64 / day_span).clamp(0.0, 1.0);
@@ -1161,6 +1197,9 @@ impl LiveRuntime {
             sunrise_frac,
             sunset_frac,
             arc_summary,
+            active_theme,
+            watch_menu_mode,
+            watch_quick_picks,
         };
         let _ = write_hub_hint(&self.data_dir, &hint);
     }
@@ -1200,7 +1239,24 @@ impl LiveRuntime {
         }
     }
 
-    async fn evaluate_ai(&self, ctx: DetectedContext, run_inference: bool) -> bool {
+    async fn query_system_one_http(
+        &self,
+        url: &str,
+        req: &kronis_ai::SystemOneDecisionRequest,
+    ) -> Option<SystemOneDecisionResponse> {
+        let resp = self.system_one_client.post(url).json(req).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<SystemOneDecisionResponse>().await.ok()
+    }
+
+    async fn evaluate_ai(
+        &self,
+        ctx: DetectedContext,
+        run_inference: bool,
+        force_pass: bool,
+    ) -> bool {
         let now = now_ms();
         let events: Vec<AiEvent> = {
             let mut buf = self.rolling_events.lock().await;
@@ -1216,6 +1272,7 @@ impl LiveRuntime {
         };
 
         let digital_absent = ctx.screen_locked || ctx.active_app.is_none();
+        let settings = load_settings_file(&self.data_dir);
 
         {
             let mut st = self.status.lock().await;
@@ -1223,6 +1280,7 @@ impl LiveRuntime {
             st.context_app = ctx.active_app.clone();
             st.screen_locked = ctx.screen_locked;
             st.digital_absent = digital_absent;
+            st.ai_backend = Some(settings.ai_backend.clone());
         }
 
         if events.is_empty() || !run_inference {
@@ -1242,77 +1300,142 @@ impl LiveRuntime {
             return false;
         }
 
-        let cluster_res = cluster_windows(&windows, 1.5, 1).ok();
         let latest = &windows[windows.len() - 1];
         let mut features = latest.features.clone();
         features.digital_absent = digital_absent;
-
-        let motion = infer_motion_pattern(&features);
-        let motion_label = format!("{motion:?}").to_ascii_lowercase();
 
         let signals = ContextSignals {
             location_zone: Some(ctx.location_zone.clone()),
             active_app: ctx.active_app.clone(),
             is_night: ctx.is_night,
             nearby_tools: Vec::new(),
-            motion_hint: Some(motion),
+            motion_hint: None,
         };
-        let candidates = fuse_evidence(&features, &signals);
 
         let owner = self.owner.lock().await.clone();
         let space = self.space.lock().await.clone();
 
-        let mut scorer = DecisionScorer::default();
-        let mut recently_rejected: HashSet<String> = HashSet::new();
-        {
+        // Stage 1: Persistent physical cluster match + multi-channel correlation table.
+        let (snap, scorer, recently_rejected, active_label, pending_nodes, choices) = {
             let db = self.db.lock().await;
+            let Ok(Some(snap)) = evaluate_pattern_snapshot(
+                &db,
+                &owner,
+                &space,
+                &windows,
+                &signals,
+                digital_absent,
+            ) else {
+                return false;
+            };
+
+            let mut scorer = DecisionScorer::default();
+            let mut recently_rejected: HashSet<String> = HashSet::new();
             if let Ok(labels) = db.list_nodes_by_kind("MicroLabel", &space) {
                 for n in labels {
                     if let Ok(ml) = serde_json::from_value::<MicroLabelPayload>(n.payload)
-                        && ml.is_negative {
-                            if now - ml.ts_ms <= 1_800_000 {
-                                recently_rejected.insert(ml.label.to_ascii_lowercase());
-                            }
-                            scorer.record_feedback(&FeedbackRecord::wrong_label(
-                                ml.label,
-                                ml.context,
-                                None,
-                                vec![],
-                            ));
+                        && ml.is_negative
+                    {
+                        if now - ml.ts_ms <= 1_800_000 {
+                            recently_rejected.insert(ml.label.to_ascii_lowercase());
                         }
+                        scorer.record_feedback(&FeedbackRecord::wrong_label(
+                            ml.label,
+                            ml.context,
+                            None,
+                            vec![],
+                        ));
+                    }
                 }
             }
-        }
 
-        let mut best_scored: Option<InferencePayload> = None;
-        for cand in &candidates {
-            if recently_rejected.contains(&cand.label.to_ascii_lowercase()) {
-                continue;
-            }
-            let s = scorer.score_candidate(cand, &ctx.location_zone);
-            if s.band != InferenceBand::Suppress && s.label != "unknown" {
-                best_scored = Some(s);
-                break;
-            }
-        }
-        let scored = best_scored.unwrap_or_else(|| {
-            candidates
-                .first()
-                .map(|c| scorer.score_candidate(c, &ctx.location_zone))
-                .unwrap_or(InferencePayload {
-                    label: "unknown".to_string(),
-                    confidence: 0.0,
-                    evidence: vec!["fallback:suppressed".to_string()],
-                    band: InferenceBand::Suppress,
-                    model_version: scorer.model_version.clone(),
-                })
-        });
+            let active_label = db
+                .active_timeblock(&space)
+                .ok()
+                .flatten()
+                .map(|b| b.payload.activity_type);
+            let pending = db
+                .list_nodes_by_kind("ActivityInference", &space)
+                .unwrap_or_default();
+            let choices = load_choice_options(&db, &space);
+
+            (snap, scorer, recently_rejected, active_label, pending, choices)
+        };
+
+        let motion_label = format!("{:?}", snap.motion_pattern).to_ascii_lowercase();
+        let top_matches: Vec<PatternCandidateDto> = snap
+            .correlated_candidates
+            .iter()
+            .take(4)
+            .map(|c| PatternCandidateDto {
+                label: c.label.clone(),
+                score: c.score,
+                support_count: c.support_count,
+            })
+            .collect();
 
         {
             let mut st = self.status.lock().await;
             st.latest_motion_pattern = Some(motion_label);
             st.latest_windows_count = windows.len();
-            st.latest_clusters_count = cluster_res.as_ref().map(|r| r.clusters.len()).unwrap_or(0);
+            st.latest_clusters_count = snap.cluster.total_clusters;
+            st.active_cluster_id = Some(snap.cluster.cluster_id.clone());
+            st.top_pattern_matches = top_matches;
+        }
+
+        // Transition gate: avoid redundant Stage-2 passes when state signature is unchanged.
+        let should_run_stage2 = {
+            let mut gate = self.last_ai_signature.lock().await;
+            let (ref prev_sig, prev_ms) = *gate;
+            if force_pass
+                || *prev_sig != snap.state_signature
+                || now - prev_ms >= STATE_HEARTBEAT_MS
+            {
+                *gate = (snap.state_signature.clone(), now);
+                true
+            } else {
+                false
+            }
+        };
+        if !should_run_stage2 {
+            return false;
+        }
+
+        // Stage 2: Optional external FOSS System-1 model pass, with PatternFusion local fallback.
+        let ext_resp = if settings.ai_backend != "pattern_fusion" {
+            if let Some(url) = settings
+                .system_one_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+                .map(str::to_string)
+                .or_else(default_system_one_url)
+            {
+                let req = build_system_one_request(
+                    settings.system_one_model.clone(),
+                    &snap,
+                    active_label.as_deref(),
+                    choices,
+                    &recently_rejected,
+                );
+                self.query_system_one_http(&url, &req).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let scored = score_decision_candidates(
+            &snap,
+            &features,
+            &signals,
+            ext_resp.as_ref(),
+            &scorer,
+            &recently_rejected,
+        );
+
+        {
+            let mut st = self.status.lock().await;
             st.last_inference_label = Some(scored.label.clone());
             st.last_inference_band = Some(format!("{:?}", scored.band).to_ascii_lowercase());
         }
@@ -1323,27 +1446,20 @@ impl LiveRuntime {
 
         {
             let db = self.db.lock().await;
-            let active_label = db
-                .active_timeblock(&space)
-                .ok()
-                .flatten()
-                .map(|b| b.payload.activity_type);
-            let pending = db
-                .list_nodes_by_kind("ActivityInference", &space)
-                .unwrap_or_default();
-
             if active_label.as_deref() == Some(scored.label.as_str()) {
                 let mut cleared = false;
-                for n in pending {
+                for n in pending_nodes {
                     if let Ok(p) = serde_json::from_value::<InferencePayload>(n.payload)
-                        && p.label == scored.label && db.tombstone_node(&n.id, now).is_ok() {
-                            cleared = true;
-                        }
+                        && p.label == scored.label
+                        && db.tombstone_node(&n.id, now).is_ok()
+                    {
+                        cleared = true;
+                    }
                 }
                 return cleared;
             }
 
-            let already_pending = pending.iter().any(|n| {
+            let already_pending = pending_nodes.iter().any(|n| {
                 serde_json::from_value::<InferencePayload>(n.payload.clone())
                     .map(|p| p.label == scored.label && p.band != InferenceBand::Suppress)
                     .unwrap_or(false)
@@ -2138,11 +2254,17 @@ async fn detect_active_app() -> Option<String> {
                 {
                     return Some("browser".to_string());
                 }
-                if ["nvim", "code", "rustrover", "zed", "antigravity", "konsole", "kitty", "alacritty"]
+                if ["nvim", "code", "rustrover", "zed", "antigravity", "helix", "emacs"]
                     .iter()
                     .any(|k| lower.contains(k))
                 {
                     return Some("vscode".to_string());
+                }
+                if ["konsole", "kitty", "alacritty", "wezterm", "foot"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return Some("terminal".to_string());
                 }
             }
         }
@@ -2162,6 +2284,11 @@ fn categorize_window_title(title: &str) -> String {
         "pdf_reader".to_string()
     } else if lower.contains("nvim") || lower.contains("code") || lower.contains("rust") || lower.contains("antigravity") {
         "vscode".to_string()
+    } else if ["konsole", "kitty", "alacritty", "wezterm", "terminal"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        "terminal".to_string()
     } else if lower.contains("firefox") || lower.contains("chromium") || lower.contains("chrome") {
         "browser".to_string()
     } else {

@@ -48,6 +48,33 @@ fn default_zone_radius_m() -> f64 {
     150.0
 }
 
+fn default_ai_backend() -> String {
+    "system_one_http".to_string()
+}
+
+pub fn default_system_one_url() -> Option<String> {
+    Some("http://127.0.0.1:8090/v1/systemone".to_string())
+}
+
+fn default_system_one_model() -> Option<String> {
+    Some("laya-onnx".to_string())
+}
+
+pub const VALID_WATCH_MENU_MODES: [&str; 3] = ["grid", "wheel", "list"];
+
+pub fn default_watch_menu_mode() -> String {
+    "grid".to_string()
+}
+
+pub fn normalize_watch_menu_mode(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if VALID_WATCH_MENU_MODES.contains(&trimmed.as_str()) {
+        trimmed
+    } else {
+        default_watch_menu_mode()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StaticSafeZone {
     pub name: String,
@@ -72,6 +99,14 @@ pub struct AppSettingsDto {
     pub body_weight_kg: f64,
     #[serde(default)]
     pub static_zones: Vec<StaticSafeZone>,
+    #[serde(default = "default_ai_backend")]
+    pub ai_backend: String,
+    #[serde(default = "default_system_one_url")]
+    pub system_one_url: Option<String>,
+    #[serde(default = "default_system_one_model")]
+    pub system_one_model: Option<String>,
+    #[serde(default = "default_watch_menu_mode")]
+    pub watch_menu_mode: String,
 }
 
 impl Default for AppSettingsDto {
@@ -85,6 +120,10 @@ impl Default for AppSettingsDto {
             gps_tracking_enabled: true,
             body_weight_kg: default_body_weight_kg(),
             static_zones: Vec::new(),
+            ai_backend: default_ai_backend(),
+            system_one_url: default_system_one_url(),
+            system_one_model: default_system_one_model(),
+            watch_menu_mode: default_watch_menu_mode(),
         }
     }
 }
@@ -211,6 +250,70 @@ pub fn save_mesh_config_file(data_dir: &Path, config: &MeshConfigDto) -> Result<
 
 pub fn pref_theme_node_id(space: &str) -> String {
     format!("pref:{space}:ui_theme")
+}
+
+pub fn pref_watch_menu_node_id(space: &str) -> String {
+    format!("pref:{space}:watch_menu")
+}
+
+pub fn read_synced_watch_menu_mode(db: &KronisDb, space: &str) -> Option<(String, i64)> {
+    let node = db.get_node(&pref_watch_menu_node_id(space)).ok().flatten()?;
+    if node.deleted {
+        return None;
+    }
+    let mode = node
+        .payload
+        .get("watch_menu_mode")
+        .and_then(|v| v.as_str())?;
+    let normalized = normalize_watch_menu_mode(mode);
+    Some((normalized, node.updated_at))
+}
+
+pub fn write_synced_watch_menu_mode(
+    db: &KronisDb,
+    owner: &str,
+    space: &str,
+    mode: &str,
+    ts_ms: i64,
+) -> Result<(), String> {
+    let id = pref_watch_menu_node_id(space);
+    let created_at = db
+        .get_node(&id)
+        .ok()
+        .flatten()
+        .map(|n| n.created_at)
+        .unwrap_or(ts_ms);
+    let normalized = normalize_watch_menu_mode(mode);
+    let node = Node {
+        id,
+        kind: "UserPreference".to_string(),
+        space: space.to_string(),
+        owner: owner.to_string(),
+        created_at,
+        updated_at: ts_ms,
+        deleted: false,
+        payload: serde_json::json!({
+            "key": "watch_menu",
+            "watch_menu_mode": normalized,
+        }),
+    };
+    db.upsert_node(&node).map_err(|e| e.to_string())
+}
+
+pub fn resolve_effective_watch_menu_mode(data_dir: &Path, db: &KronisDb) -> String {
+    let local = load_settings_file(data_dir);
+    let local_ts = std::fs::metadata(data_dir.join("settings.json"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if let Some((synced_mode, synced_ts)) = read_synced_watch_menu_mode(db, &local.space)
+        && synced_ts > local_ts
+    {
+        return synced_mode;
+    }
+    normalize_watch_menu_mode(&local.watch_menu_mode)
 }
 
 pub fn load_local_theme_file(data_dir: &Path) -> Option<(String, i64)> {

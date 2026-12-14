@@ -698,6 +698,7 @@ class CollectorService : Service(), SensorEventListener {
             if (anyOk) {
                 lastHubSuccessMs = System.currentTimeMillis()
                 latestHubReply = latestAlert
+                WatchMenuCache.updateFromHubReply(this, latestAlert)
                 updateWatchGpsPolicy(latestAlert)
                 handleHubAlert(latestAlert)
                 WatchFaceState.updateFromCollector(

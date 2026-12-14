@@ -57,6 +57,15 @@
         <span class="badge" v-if="live.latest_windows_count > 0">
           {{ live.latest_windows_count }}w / {{ live.latest_clusters_count }}c
         </span>
+        <span class="badge" v-if="live.active_cluster_id">
+          {{ live.active_cluster_id }}
+        </span>
+        <span class="badge" v-if="live.ai_backend">
+          ai: {{ live.ai_backend === 'system_one_http' ? 'laya+cluster' : 'cluster+rules' }}
+        </span>
+        <span class="badge badge-accent" v-if="live.top_pattern_matches && live.top_pattern_matches.length > 0">
+          prior: {{ live.top_pattern_matches[0].label }} ({{ Math.round(live.top_pattern_matches[0].score * 100) }}%)
+        </span>
       </div>
       <button type="button" class="btn btn-sm" :disabled="busy" @click="runAiPass">
         Run AI Pass

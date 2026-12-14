@@ -28,8 +28,9 @@ use crate::{
     },
     live::{LiveRuntime, LiveTelemetryDto},
     theme::{
-        load_mesh_config_file, load_settings_file, save_mesh_config_file, save_settings_file,
-        AppSettingsDto, MeshConfigDto, StaticSafeZone,
+        default_system_one_url, load_mesh_config_file, load_settings_file, normalize_watch_menu_mode,
+        resolve_effective_watch_menu_mode, save_mesh_config_file, save_settings_file,
+        write_synced_watch_menu_mode, AppSettingsDto, MeshConfigDto, StaticSafeZone,
     },
 };
 
@@ -235,7 +236,10 @@ async fn identity_snapshot(state: &AppState) -> (String, String) {
     (owner, space)
 }
 
-fn collect_activity_types(db: &KronisDb, space: &str) -> Result<Vec<ActivityTypeDto>, String> {
+pub fn collect_activity_types_with_counts(
+    db: &KronisDb,
+    space: &str,
+) -> Result<Vec<(ActivityTypeDto, usize)>, String> {
     let nodes = db
         .list_nodes_by_kind("ActivityType", space)
         .map_err(|e| e.to_string())?;
@@ -273,15 +277,28 @@ fn collect_activity_types(db: &KronisDb, space: &str) -> Result<Vec<ActivityType
         }
     }
 
-    let mut out: Vec<ActivityTypeDto> = by_name.into_values().map(|(_, d)| d).collect();
-    out.sort_by(|a, b| {
-        let (ca, ta) = freq.get(&a.name).copied().unwrap_or((0, 0));
-        let (cb, tb) = freq.get(&b.name).copied().unwrap_or((0, 0));
-        cb.cmp(&ca)
+    let mut out: Vec<(ActivityTypeDto, usize)> = by_name
+        .into_values()
+        .map(|(_, d)| {
+            let cnt = freq.get(&d.name).map(|(c, _)| *c).unwrap_or(0);
+            (d, cnt)
+        })
+        .collect();
+    out.sort_by(|(a, ca), (b, cb)| {
+        let ta = freq.get(&a.name).map(|(_, t)| *t).unwrap_or(0);
+        let tb = freq.get(&b.name).map(|(_, t)| *t).unwrap_or(0);
+        cb.cmp(ca)
             .then_with(|| tb.cmp(&ta))
             .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
     });
     Ok(out)
+}
+
+fn collect_activity_types(db: &KronisDb, space: &str) -> Result<Vec<ActivityTypeDto>, String> {
+    Ok(collect_activity_types_with_counts(db, space)?
+        .into_iter()
+        .map(|(dto, _)| dto)
+        .collect())
 }
 
 fn collect_pending_inferences(db: &KronisDb, space: &str) -> Result<Vec<InferenceDto>, String> {
@@ -1001,7 +1018,10 @@ pub async fn sync_with_peer(
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
-    Ok(load_settings_file(&state.data_dir))
+    let mut cfg = load_settings_file(&state.data_dir);
+    let db = state.db.lock().await;
+    cfg.watch_menu_mode = resolve_effective_watch_menu_mode(&state.data_dir, &db);
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -1052,6 +1072,22 @@ pub async fn save_settings(
                 z
             })
             .collect(),
+        ai_backend: if settings.ai_backend.trim() == "pattern_fusion" {
+            "pattern_fusion".to_string()
+        } else {
+            "system_one_http".to_string()
+        },
+        system_one_url: settings
+            .system_one_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .or_else(default_system_one_url),
+        system_one_model: settings
+            .system_one_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .or_else(|| Some("laya-onnx".to_string())),
+        watch_menu_mode: normalize_watch_menu_mode(&settings.watch_menu_mode),
     };
     save_settings_file(&state.data_dir, &clean)?;
 
@@ -1067,6 +1103,13 @@ pub async fn save_settings(
         let db = state.db.lock().await;
         db.seed_day_one(&clean.owner, &clean.space)
             .map_err(|e| e.to_string())?;
+        let _ = write_synced_watch_menu_mode(
+            &db,
+            &clean.owner,
+            &clean.space,
+            &clean.watch_menu_mode,
+            now_ms(),
+        );
     }
 
     let mut mesh_cfg = load_mesh_config_file(&state.data_dir);

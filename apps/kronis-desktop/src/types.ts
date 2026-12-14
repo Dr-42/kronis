@@ -117,6 +117,9 @@ export interface LiveTelemetryDto {
   pending_alert: BlockAlertDto | null;
   devices: DevicePresenceDto[];
   active_theme?: ThemeId | null;
+  active_cluster_id?: string | null;
+  ai_backend?: string | null;
+  top_pattern_matches?: { label: string; score: number; support_count: number }[];
 }
 
 export interface DevicePresenceDto {
@@ -298,6 +301,10 @@ export interface AppSettingsDto {
   gps_tracking_enabled?: boolean;
   body_weight_kg?: number;
   static_zones?: StaticSafeZone[];
+  ai_backend?: string;
+  system_one_url?: string | null;
+  system_one_model?: string | null;
+  watch_menu_mode?: 'grid' | 'wheel' | 'list' | string;
 }
 
 export interface DailyHealthSummaryPayload {

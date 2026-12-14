@@ -1,0 +1,14 @@
+{
+  "name": "kronis-systemone",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight local FOSS System-1 (Laya) HTTP decision sidecar for Kronis",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/server.test.mjs"
+  },
+  "dependencies": {
+    "@receptron/laya": "^0.2.0"
+  }
+}

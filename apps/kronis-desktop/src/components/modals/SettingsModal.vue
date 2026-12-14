@@ -35,6 +35,41 @@
           <input id="cfg-gps" type="checkbox" v-model="form.gps_tracking_enabled" style="width: auto" />
           <label for="cfg-gps" style="margin: 0">Enable Smart Workout GPS (Phone first · Watch fallback · skipped in Static Zones)</label>
         </div>
+        <div class="divider"></div>
+        <div class="form-group">
+          <label for="cfg-ai-backend">AI Decision Backend</label>
+          <custom-dropdown
+            id="cfg-ai-backend"
+            v-model="form.ai_backend"
+            :options="aiBackendOptions"
+          />
+        </div>
+        <div v-if="form.ai_backend === 'system_one_http'" class="form-group">
+          <label for="cfg-sys1-url">System-1 Endpoint URL (Laya / OpenJev)</label>
+          <input
+            id="cfg-sys1-url"
+            type="text"
+            v-model="form.system_one_url"
+            placeholder="http://127.0.0.1:8090/v1/systemone"
+          />
+        </div>
+        <div v-if="form.ai_backend === 'system_one_http'" class="form-group">
+          <label for="cfg-sys1-model">Model Tag (optional)</label>
+          <input
+            id="cfg-sys1-model"
+            type="text"
+            v-model="form.system_one_model"
+            placeholder="laya-onnx"
+          />
+        </div>
+        <div class="form-group">
+          <label for="cfg-watch-menu">Watch App 1-Tap Menu Mode (synced)</label>
+          <custom-dropdown
+            id="cfg-watch-menu"
+            v-model="form.watch_menu_mode"
+            :options="watchMenuOptions"
+          />
+        </div>
         <div class="modal-actions" style="margin-top: 0.75rem">
           <button type="submit" class="btn btn-primary" :disabled="saving">
             {{ saving ? 'Saving...' : 'Save Settings' }}
@@ -97,12 +132,25 @@ export default defineComponent({
         gps_tracking_enabled: true,
         body_weight_kg: 70,
         static_zones: [],
+        ai_backend: 'system_one_http',
+        system_one_url: 'http://127.0.0.1:8090/v1/systemone',
+        system_one_model: 'laya-onnx',
+        watch_menu_mode: 'grid',
       } as AppSettingsDto,
       importDir: '',
       saving: false,
       importing: false,
       importResult: '',
       localError: '',
+      aiBackendOptions: [
+        { value: 'system_one_http', label: 'system_one_http (default)', meta: 'Stage-1 clusters + Laya ONNX System-1' },
+        { value: 'pattern_fusion', label: 'pattern_fusion', meta: 'Offline Stage-1 clusters + rule fallback' },
+      ] as DropdownOption[],
+      watchMenuOptions: [
+        { value: 'grid', label: 'grid (2-col color tiles)', meta: 'Compact 2xN colored pills · fast scan' },
+        { value: 'wheel', label: 'wheel (Focus dial + step)', meta: 'Large single card + Prev/Next · zero mis-taps' },
+        { value: 'list', label: 'list (Full color rows)', meta: 'Full titles + usage count badges' },
+      ] as DropdownOption[],
       zoneOptions: [
         { value: 'home', label: 'home', meta: 'Static · GPS off' },
         { value: 'desk', label: 'desk', meta: 'Coding / Reading' },
@@ -148,7 +196,14 @@ export default defineComponent({
   },
   async mounted() {
     try {
-      this.form = await invoke<AppSettingsDto>('get_settings');
+      const loaded = await invoke<AppSettingsDto>('get_settings');
+      this.form = {
+        ...loaded,
+        ai_backend: loaded.ai_backend || 'system_one_http',
+        system_one_url: loaded.system_one_url || 'http://127.0.0.1:8090/v1/systemone',
+        system_one_model: loaded.system_one_model || 'laya-onnx',
+        watch_menu_mode: loaded.watch_menu_mode || 'grid',
+      };
     } catch (e) {
       this.localError = formatError(e);
     }

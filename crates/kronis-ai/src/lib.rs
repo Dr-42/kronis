@@ -2,7 +2,9 @@ pub mod clustering;
 pub mod error;
 pub mod features;
 pub mod fusion;
+pub mod pattern;
 pub mod scorer;
+pub mod system_one;
 
 pub use clustering::{
     cluster_windows, correlate_clusters_with_graph, rank_all_cluster_labels,
@@ -17,7 +19,17 @@ pub use features::{
 pub use fusion::{
     fuse_evidence, fuse_top, infer_motion_pattern, ContextSignals, FusionCandidate, MotionPattern,
 };
+pub use pattern::{
+    circadian_band_for_ms, evaluate_pattern_snapshot, normalize_app_group,
+    normalize_physical_vector, update_persistent_cluster, PatternMatchCandidate, PatternSnapshot,
+    PersistentClusterMatch, PHYSICAL_CLUSTER_VERSION, PHYSICAL_DISTANCE_THRESHOLD,
+};
 pub use scorer::{
     classify_band, persist_feedback_to_db, DecisionScorer, FeedbackRecord, ASSERT_THRESHOLD,
     SUPPRESS_THRESHOLD,
+};
+pub use system_one::{
+    build_system_one_request, load_choice_options, score_decision_candidates, DecisionBackendKind,
+    PatternPriorDto, SystemOneChoiceOption, SystemOneChoiceScore, SystemOneDecisionRequest,
+    SystemOneDecisionResponse, SystemOneStatePacket,
 };

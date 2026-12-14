@@ -55,6 +55,16 @@ object HubSender {
         isNegative: Boolean,
         targetNodeId: String? = null
     ): Boolean {
+        return sendMicroLabelWithAck(config, label, context, isNegative, targetNodeId).ok
+    }
+
+    fun sendMicroLabelWithAck(
+        config: HubConfig,
+        label: String,
+        context: String,
+        isNegative: Boolean,
+        targetNodeId: String? = null
+    ): SendAck {
         val ev = JSONObject().apply {
             put("ts_ms", System.currentTimeMillis())
             put("kind", "micro_label")
@@ -65,7 +75,7 @@ object HubSender {
                 put("target_node_id", targetNodeId)
             }
         }
-        return sendEvents(config, listOf(ev))
+        return sendEventsWithAck(config, listOf(ev))
     }
 
     fun sendFramedJson(config: HubConfig, json: String): Boolean {
