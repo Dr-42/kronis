@@ -290,7 +290,7 @@ export default defineComponent({
       this.errorMsg = '';
       try {
         const res = await invoke<AuthStateDto>('complete_google_oauth_manual', {
-          callbackOrCode: this.manualCallbackInput.trim(),
+          callbackInput: this.manualCallbackInput.trim(),
         });
         this.authState = res;
         this.pendingOAuthUrl = '';

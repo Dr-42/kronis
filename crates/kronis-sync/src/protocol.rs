@@ -7,14 +7,16 @@ use kronis_core::{types::now_ms, CrrChange, KronisDb};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::error::{Result, SyncError};
 use crate::identity::{parse_signature_hex, parse_verifying_key_hex, pubkey_hex};
 use crate::space::{authorize_peer_for_space, CapabilityRole, Space, SpaceCapability};
 
-pub const MAX_SYNC_FRAME_BYTES: usize = 67_108_864; // 64 MiB
+pub const MAX_SYNC_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_PREAUTH_FRAME_BYTES: usize = 16 * 1024; // 16 KiB
+const MAX_CONCURRENT_SYNC_CONNS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -124,18 +126,26 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, msg: &SyncMsg) -
     Ok(())
 }
 
-/// Reads a length-prefixed (`[4-byte BE u32 len][UTF-8 JSON]`) `SyncMsg` frame using `read_exact`.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SyncMsg> {
+/// Reads a length-prefixed (`[4-byte BE u32 len][UTF-8 JSON]`) `SyncMsg` frame bounded by `max_bytes`.
+pub async fn read_frame_capped<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<SyncMsg> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_SYNC_FRAME_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(SyncError::Protocol(format!("invalid frame length: {len}")));
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     let msg: SyncMsg = serde_json::from_slice(&buf)?;
     Ok(msg)
+}
+
+/// Reads a length-prefixed (`[4-byte BE u32 len][UTF-8 JSON]`) `SyncMsg` frame using `read_exact`.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SyncMsg> {
+    read_frame_capped(reader, MAX_SYNC_FRAME_BYTES).await
 }
 
 fn verify_challenge_response(
@@ -168,7 +178,7 @@ pub async fn handle_sync_connection(
     state: &SyncServerState,
 ) -> Result<()> {
     // Step 1: Respond to client's challenge so client authenticates this server.
-    let first = read_frame(&mut stream).await?;
+    let first = read_frame_capped(&mut stream, MAX_PREAUTH_FRAME_BYTES).await?;
     let client_nonce = match first {
         SyncMsg::Challenge { nonce } if !nonce.is_empty() && nonce.len() <= 128 => nonce,
         SyncMsg::Challenge { .. } => {
@@ -205,7 +215,7 @@ pub async fn handle_sync_connection(
     )
     .await?;
 
-    let client_resp = read_frame(&mut stream).await?;
+    let client_resp = read_frame_capped(&mut stream, MAX_PREAUTH_FRAME_BYTES).await?;
     let authed_peer_pubkey = match client_resp {
         SyncMsg::ChallengeResponse {
             nonce,
@@ -294,7 +304,16 @@ pub async fn handle_sync_connection(
         let matching_cap = reg
             .capabilities
             .iter()
-            .find(|c| c.grantee_pubkey_hex == peer_pubkey && c.space_id == space_id);
+            .filter(|c| {
+                c.grantee_pubkey_hex == peer_pubkey
+                    && c.space_id == space_id
+                    && c.expires_at_ms.map(|exp| exp > now_ms()).unwrap_or(true)
+            })
+            .max_by_key(|c| match c.role {
+                CapabilityRole::Owner => 3u8,
+                CapabilityRole::ReadWrite => 2u8,
+                CapabilityRole::ReadOnly => 1u8,
+            });
 
         if let Err(err) =
             authorize_peer_for_space(&reg.space, &peer_pubkey, matching_cap, now_ms())
@@ -309,11 +328,12 @@ pub async fn handle_sync_connection(
             return Err(err);
         }
 
-        if is_write
-            && reg.space.owner_pubkey_hex != peer_pubkey
-            && !reg.space.member_pubkeys.iter().any(|k| k == &peer_pubkey)
-            && matching_cap.map(|c| c.role == CapabilityRole::ReadOnly).unwrap_or(false)
-        {
+        let can_write = reg.space.owner_pubkey_hex == peer_pubkey
+            || reg.space.member_pubkeys.iter().any(|k| k == &peer_pubkey)
+            || matching_cap
+                .map(|c| matches!(c.role, CapabilityRole::Owner | CapabilityRole::ReadWrite))
+                .unwrap_or(false);
+        if is_write && !can_write {
             let msg = format!("peer {peer_pubkey} has read-only access to {}", reg.space.id);
             let _ = write_frame(&mut stream, &SyncMsg::Error { message: msg.clone() }).await;
             return Err(SyncError::Unauthorized(msg));
@@ -354,10 +374,15 @@ pub async fn handle_sync_connection(
 
 /// Runs the length-framed authenticated CRR sync server loop.
 pub async fn serve_sync(listener: TcpListener, state: SyncServerState) -> Result<()> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SYNC_CONNS));
     loop {
         let (stream, _addr) = listener.accept().await?;
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
         let st = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 handle_sync_connection(stream, &st),
@@ -365,6 +390,7 @@ pub async fn serve_sync(listener: TcpListener, state: SyncServerState) -> Result
             .await;
         });
     }
+    Ok(())
 }
 
 async fn client_authenticate(

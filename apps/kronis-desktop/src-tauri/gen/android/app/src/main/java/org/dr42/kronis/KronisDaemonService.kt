@@ -34,7 +34,12 @@ class KronisDaemonService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "kronis_daemon_channel"
+        private const val ALERT_CHANNEL_ID = "kronis_suggestion_alerts"
         private const val NOTIF_ID = 4210
+        private const val ALERT_NOTIFICATION_ID = 4202
+        private const val ACTION_RESOLVE_ALERT = "org.dr42.kronis.ACTION_RESOLVE_ALERT"
+        private const val EXTRA_INF_ID = "inf_id"
+        private const val EXTRA_ACCEPT = "accept"
 
         @Volatile
         var isRunning: Boolean = false
@@ -79,6 +84,10 @@ class KronisDaemonService : Service() {
     private var gpsTrackingEnabled: Boolean = true
     @Volatile
     private var workoutActive: Boolean = false
+    @Volatile
+    private var lastPostedAlertId: String? = null
+    @Volatile
+    private var lastAlertFirstSeenLocalMs: Long = 0L
 
     private val locationListener = LocationListener { loc ->
         onPhoneLocationFix(loc)
@@ -86,6 +95,7 @@ class KronisDaemonService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        KronisWidgetProvider.initContext(applicationContext)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         createChannel()
     }
@@ -118,6 +128,20 @@ class KronisDaemonService : Service() {
             }
         } else {
             startForeground(NOTIF_ID, notification)
+        }
+
+        if (intent?.action == ACTION_RESOLVE_ALERT) {
+            val infId = intent.getStringExtra(EXTRA_INF_ID) ?: ""
+            val accept = intent.getBooleanExtra(EXTRA_ACCEPT, true)
+            cancelSuggestionNotification()
+            if (infId.isNotEmpty()) {
+                val enc = java.net.URLEncoder.encode(infId, "UTF-8")
+                val appCtx = applicationContext
+                scheduler.execute {
+                    KronisWidgetProvider.httpCall("POST", "/resolve?id=$enc&accept=$accept")
+                    KronisWidgetProvider.refreshAllWidgets(appCtx)
+                }
+            }
         }
 
         if (!isRunning) {
@@ -188,6 +212,9 @@ class KronisDaemonService : Service() {
                         }
                     }
                     staticZones = zones
+
+                    val alertObj = root.optJSONObject("pending_alert")
+                    syncSuggestionNotification(alertObj)
 
                     val insideStatic = isLastKnownInsideStaticZone(zones)
                     if (workoutActive && gpsTrackingEnabled && !suppressedByPolicy && !insideStatic) {
@@ -323,7 +350,113 @@ class KronisDaemonService : Service() {
                 setShowBadge(false)
             }
             manager.createNotificationChannel(ch)
+
+            val alertCh = NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "Kronis Activity Suggestions",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Activity switch prompts synced across your mesh"
+                setShowBadge(true)
+            }
+            manager.createNotificationChannel(alertCh)
         }
+    }
+
+    private fun syncSuggestionNotification(alertObj: JSONObject?) {
+        if (alertObj == null) {
+            if (lastPostedAlertId != null) {
+                cancelSuggestionNotification()
+            }
+            return
+        }
+        val infId = alertObj.optString("inference_id", "")
+        if (infId.isEmpty()) {
+            cancelSuggestionNotification()
+            return
+        }
+        val isPrio = alertObj.optBoolean("is_this_device_priority", true)
+        val nowMs = System.currentTimeMillis()
+        if (lastPostedAlertId != infId) {
+            if (lastAlertFirstSeenLocalMs == 0L) {
+                lastAlertFirstSeenLocalMs = nowMs
+            }
+            val ready = isPrio || (nowMs - lastAlertFirstSeenLocalMs >= 15_000L)
+            if (!ready) return
+
+            val title = alertObj.optString("title", "Activity")
+            val fromLabel = alertObj.optString("from_label", "Idle").ifBlank { "Idle" }
+            val pct = Math.round(alertObj.optDouble("confidence", 0.0) * 100.0)
+            val prioName = alertObj.optString("priority_device_name", "")
+            val prioNote = if (isPrio) "Priority device" else if (prioName.isNotBlank()) "Synced ($prioName)" else "Synced alert"
+
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            val openPi = PendingIntent.getActivity(
+                this,
+                4200,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val acceptIntent = Intent(this, KronisDaemonService::class.java).apply {
+                action = ACTION_RESOLVE_ALERT
+                putExtra(EXTRA_INF_ID, infId)
+                putExtra(EXTRA_ACCEPT, true)
+            }
+            val acceptPi = PendingIntent.getService(
+                this,
+                4203,
+                acceptIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val rejectIntent = Intent(this, KronisDaemonService::class.java).apply {
+                action = ACTION_RESOLVE_ALERT
+                putExtra(EXTRA_INF_ID, infId)
+                putExtra(EXTRA_ACCEPT, false)
+            }
+            val rejectPi = PendingIntent.getService(
+                this,
+                4204,
+                rejectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val publicNotif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Kronis suggestion ready")
+                .setContentText("Unlock phone to review activity suggestion")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+
+            val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Switch to $title? ($pct%)")
+                .setContentText("$fromLabel → $title · $prioNote")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotif)
+                .setContentIntent(openPi)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .addAction(0, "Accept", acceptPi)
+                .addAction(0, "Wrong label", rejectPi)
+                .build()
+
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(ALERT_NOTIFICATION_ID, notif)
+            lastPostedAlertId = infId
+        }
+    }
+
+    private fun cancelSuggestionNotification() {
+        lastPostedAlertId = null
+        lastAlertFirstSeenLocalMs = 0L
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(ALERT_NOTIFICATION_ID)
     }
 
     private fun buildNotification(text: String): Notification {

@@ -110,70 +110,72 @@ export default defineComponent({
       return val || fallback;
     },
     rebuildChart() {
-      if (this.chart) {
-        this.chart.destroy();
-        this.chart = null;
-      }
-      if (this.isEmptyForMode) return;
-      const canvas = this.$refs.canvas as HTMLCanvasElement | undefined;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      this.$nextTick(() => {
+        if (this.chart) {
+          this.chart.destroy();
+          this.chart = null;
+        }
+        if (this.isEmptyForMode) return;
+        const canvas = this.$refs.canvas as HTMLCanvasElement | undefined;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
 
-      const textMuted = this.cssVar('--text-2', '#8a8aa0');
-      const gridColor = 'rgba(148, 163, 184, 0.14)';
+        const textMuted = this.cssVar('--text-2', '#8a8aa0');
+        const gridColor = 'rgba(148, 163, 184, 0.14)';
 
-      let config: ChartConfiguration;
+        let config: ChartConfiguration;
 
-      if (this.mode === 'timeline') {
-        const pts = this.telemetry.hr_series;
-        const labels = pts.map((p) => p.label);
-        const mins = pts.map((p) => p.min_bpm);
-        const maxs = pts.map((p) => p.max_bpm);
-        const avgs = pts.map((p) => p.avg_bpm);
+        if (this.mode === 'timeline') {
+          const pts = this.telemetry.hr_series;
+          const labels = pts.map((p) => p.label);
+          const mins = pts.map((p) => p.min_bpm);
+          const maxs = pts.map((p) => p.max_bpm);
+          const avgs = pts.map((p) => p.avg_bpm);
+          const singleOrSparse = pts.length <= 3;
 
-        const grad = ctx.createLinearGradient(0, 0, 0, 230);
-        grad.addColorStop(0, 'rgba(251, 113, 133, 0.34)');
-        grad.addColorStop(1, 'rgba(251, 113, 133, 0.02)');
+          const grad = ctx.createLinearGradient(0, 0, 0, 230);
+          grad.addColorStop(0, 'rgba(251, 113, 133, 0.34)');
+          grad.addColorStop(1, 'rgba(251, 113, 133, 0.02)');
 
-        config = {
-          type: 'line',
-          data: {
-            labels,
-            datasets: [
-              {
-                label: 'Min BPM',
-                data: mins,
-                borderColor: 'rgba(56, 189, 248, 0.45)',
-                borderWidth: 1,
-                borderDash: [3, 3],
-                pointRadius: 0,
-                tension: 0.32,
-                fill: false,
-              },
-              {
-                label: 'Max BPM',
-                data: maxs,
-                borderColor: 'rgba(244, 63, 94, 0.48)',
-                backgroundColor: grad,
-                borderWidth: 1,
-                pointRadius: 0,
-                tension: 0.32,
-                fill: 0,
-              },
-              {
-                label: 'Mean HR',
-                data: avgs,
-                borderColor: '#fb7185',
-                backgroundColor: '#fb7185',
-                borderWidth: 2.5,
-                pointRadius: pts.length > 48 ? 1.5 : 3,
-                pointHoverRadius: 5,
-                tension: 0.32,
-                fill: false,
-              },
-            ],
-          },
+          config = {
+            type: 'line',
+            data: {
+              labels,
+              datasets: [
+                {
+                  label: 'Min BPM',
+                  data: mins,
+                  borderColor: 'rgba(56, 189, 248, 0.45)',
+                  borderWidth: 1,
+                  borderDash: [3, 3],
+                  pointRadius: singleOrSparse ? 3 : 0,
+                  tension: 0.32,
+                  fill: false,
+                },
+                {
+                  label: 'Max BPM',
+                  data: maxs,
+                  borderColor: 'rgba(244, 63, 94, 0.48)',
+                  backgroundColor: grad,
+                  borderWidth: 1,
+                  pointRadius: singleOrSparse ? 3 : 0,
+                  tension: 0.32,
+                  fill: pts.length > 1 ? 0 : false,
+                },
+                {
+                  label: 'Mean HR',
+                  data: avgs,
+                  borderColor: '#fb7185',
+                  backgroundColor: '#fb7185',
+                  borderWidth: 2.5,
+                  pointRadius: singleOrSparse ? 5 : pts.length > 48 ? 1.5 : 3,
+                  pointHoverRadius: 6,
+                  tension: 0.32,
+                  fill: false,
+                },
+              ],
+            },
           options: {
             responsive: true,
             maintainAspectRatio: false,
@@ -318,9 +320,10 @@ export default defineComponent({
             },
           },
         };
-      }
+        }
 
-      this.chart = new Chart(ctx, config);
+        this.chart = new Chart(ctx, config);
+      });
     },
   },
   mounted() {

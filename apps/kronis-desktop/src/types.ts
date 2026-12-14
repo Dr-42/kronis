@@ -307,6 +307,7 @@ export interface AppSettingsDto {
   watch_menu_mode?: 'grid' | 'wheel' | 'list' | string;
   oauth_client_id?: string | null;
   oauth_client_secret?: string | null;
+  oauth_client_secret_configured?: boolean;
 }
 
 export interface AccountSummaryDto {
@@ -347,6 +348,9 @@ export interface DeviceLockStateDto {
   biometrics_available: boolean;
   biometrics_label: string;
   updated_at_ms: number;
+  retry_after_sec: number;
+  display_name: string;
+  avatar_url: string | null;
 }
 
 export interface StartOAuthResultDto {

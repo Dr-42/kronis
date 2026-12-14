@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
@@ -6,6 +7,40 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SyncError};
+
+/// Atomically writes sensitive file bytes with private permissions (`0600` file, `0700` dir on Unix).
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let tmp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
 
 /// Generates a fresh Ed25519 signing keypair using OS randomness.
 pub fn generate_signing_key() -> SigningKey {
@@ -27,12 +62,8 @@ pub fn load_or_generate_signing_key(path: &Path) -> Result<SigningKey> {
         return Ok(SigningKey::from_bytes(&arr));
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
     let signing_key = generate_signing_key();
-    fs::write(path, signing_key.to_bytes())?;
+    write_private_file(path, &signing_key.to_bytes())?;
     Ok(signing_key)
 }
 

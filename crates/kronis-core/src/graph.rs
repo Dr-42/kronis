@@ -373,6 +373,12 @@ impl KronisDb {
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
             )?;
             for c in changes {
+                if !matches!(c.table.as_str(), "nodes" | "edges" | "type_registry") {
+                    return Err(KronisError::Validation(format!(
+                        "disallowed CRR table in sync payload: {}",
+                        c.table
+                    )));
+                }
                 let sql_val = match &c.val {
                     None => rusqlite::types::Value::Null,
                     Some(Value::Null) => rusqlite::types::Value::Null,

@@ -44,19 +44,49 @@ pub struct ImportReport {
     pub midnight_stitches: usize,
 }
 
+const MAX_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_safe_json_file(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(crate::error::KronisError::Validation(format!(
+            "refusing non-regular file or symlink during import: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(crate::error::KronisError::Validation(format!(
+            "import file exceeds 16 MiB safety limit: {}",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buf = String::new();
+    file.take(MAX_IMPORT_FILE_BYTES + 1).read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
 pub fn import_time_scheduler_dir(
     db: &KronisDb,
     data_dir: &Path,
     owner: &str,
     space: &str,
 ) -> Result<ImportReport> {
+    let dir_meta = std::fs::symlink_metadata(data_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(crate::error::KronisError::Validation(format!(
+            "import root must be a real directory (not a symlink): {}",
+            data_dir.display()
+        )));
+    }
     let ts = now_ms();
     let mut type_map: HashMap<u8, String> = HashMap::new();
     let mut block_types_imported = 0usize;
 
     let bt_path = data_dir.join("blocktypes.json");
     if bt_path.exists() {
-        let raw = std::fs::read_to_string(&bt_path)?;
+        let raw = read_safe_json_file(&bt_path)?;
         let legacy_types: Vec<LegacyBlockType> = serde_json::from_str(&raw)?;
         for bt in legacy_types {
             let color_hex = format!("#{:02x}{:02x}{:02x}", bt.color.r, bt.color.g, bt.color.b);
@@ -92,7 +122,7 @@ pub fn import_time_scheduler_dir(
             .collect();
         files.sort();
         for f in files {
-            let raw = std::fs::read_to_string(&f)?;
+            let raw = read_safe_json_file(&f)?;
             if raw.trim().is_empty() {
                 continue;
             }
@@ -152,7 +182,7 @@ pub fn import_time_scheduler_dir(
 
     let cb_path = data_dir.join("currentblock.json");
     if cb_path.exists() && db.active_timeblock(space)?.is_none() {
-        let raw = std::fs::read_to_string(&cb_path)?;
+        let raw = read_safe_json_file(&cb_path)?;
         let cb: LegacyCurrentBlock = serde_json::from_str(&raw)?;
         let act_name = type_map
             .get(&cb.block_type_id)

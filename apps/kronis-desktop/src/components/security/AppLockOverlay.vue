@@ -71,7 +71,7 @@ import { DeviceLockStateDto, formatError } from '../../types';
 
 interface AndroidSecurityBridge {
   isBiometricAvailable(): boolean;
-  promptBiometricUnlock(reason: string): void;
+  promptBiometricUnlock(reason: string, challengeNonce: string): void;
 }
 
 declare global {
@@ -160,13 +160,23 @@ export default defineComponent({
       const androidBridge = window.KronisAndroidSecurity;
       if (androidBridge && typeof androidBridge.promptBiometricUnlock === 'function') {
         this.busy = true;
+        let challengeNonce = '';
+        try {
+          challengeNonce = await invoke<string>('begin_android_biometric_challenge');
+        } catch (e) {
+          this.busy = false;
+          this.errorMsg = formatError(e);
+          return;
+        }
         window.__onKronisAndroidBiometricResult = async (ok: boolean, msg?: string) => {
           try {
             if (!ok) {
               this.errorMsg = msg || 'Biometric unlock canceled or failed';
               return;
             }
-            const next = await invoke<DeviceLockStateDto>('complete_android_biometric_unlock');
+            const next = await invoke<DeviceLockStateDto>('complete_android_biometric_unlock', {
+              nonce: challengeNonce,
+            });
             this.$emit('unlocked', next);
           } catch (e) {
             this.errorMsg = formatError(e);
@@ -174,7 +184,10 @@ export default defineComponent({
             this.busy = false;
           }
         };
-        androidBridge.promptBiometricUnlock(`Unlock ${this.displayName || 'Kronis'}`);
+        androidBridge.promptBiometricUnlock(
+          `Unlock ${this.displayName || 'Kronis'}`,
+          challengeNonce
+        );
         return;
       }
 

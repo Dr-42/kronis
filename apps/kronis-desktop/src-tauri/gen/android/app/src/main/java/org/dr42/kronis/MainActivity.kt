@@ -26,9 +26,14 @@ class MainActivity : TauriActivity() {
   private val widgetBridgeExecutor = Executors.newSingleThreadExecutor()
   @Volatile
   private var tauriWebView: WebView? = null
+  @Volatile
+  private var pendingChallengeNonce: String = ""
 
   companion object {
     private const val REQ_CONFIRM_DEVICE_CREDENTIAL = 4201
+
+    @JvmStatic
+    external fun nativeNotifyBiometricUnlocked(nonce: String): Boolean
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -72,6 +77,12 @@ class MainActivity : TauriActivity() {
 
   private fun handleWidgetIntent(intent: Intent?) {
     val action = intent?.getStringExtra(KronisWidgetProvider.EXTRA_ACTION) ?: return
+    val suppliedSecret = intent.getStringExtra(KronisWidgetProvider.EXTRA_INTERNAL_SECRET) ?: ""
+    val expectedSecret = KronisWidgetProvider.getOrCreateInternalAuthSecret(applicationContext)
+    if (suppliedSecret.isEmpty() || suppliedSecret != expectedSecret) {
+      intent.removeExtra(KronisWidgetProvider.EXTRA_ACTION)
+      return
+    }
     val label = intent.getStringExtra(KronisWidgetProvider.EXTRA_LABEL) ?: ""
     val infId = intent.getStringExtra(KronisWidgetProvider.EXTRA_INFERENCE_ID) ?: ""
     val accept = intent.getBooleanExtra(KronisWidgetProvider.EXTRA_ACCEPT, true)
@@ -130,8 +141,11 @@ class MainActivity : TauriActivity() {
     super.onActivityResult(requestCode, resultCode, data)
     if (requestCode == REQ_CONFIRM_DEVICE_CREDENTIAL) {
       if (resultCode == Activity.RESULT_OK) {
-        notifyWebBiometricResult(true, "")
+        val ok = pendingChallengeNonce.isNotEmpty() && nativeNotifyBiometricUnlocked(pendingChallengeNonce)
+        pendingChallengeNonce = ""
+        notifyWebBiometricResult(ok, if (ok) "" else "Challenge verification failed")
       } else {
+        pendingChallengeNonce = ""
         notifyWebBiometricResult(false, "Device authentication canceled")
       }
     }
@@ -151,8 +165,14 @@ class MainActivity : TauriActivity() {
     return km.isDeviceSecure
   }
 
-  private fun triggerNativeBiometricPrompt(reason: String) {
+  private fun triggerNativeBiometricPrompt(reason: String, challengeNonce: String) {
     val cleanReason = reason.ifBlank { "Unlock Kronis" }
+    val nonce = challengeNonce.trim()
+    if (nonce.isEmpty()) {
+      notifyWebBiometricResult(false, "Missing biometric challenge nonce")
+      return
+    }
+    pendingChallengeNonce = nonce
     runOnUiThread {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         val builder = BiometricPrompt.Builder(this)
@@ -176,17 +196,20 @@ class MainActivity : TauriActivity() {
           object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
               super.onAuthenticationSucceeded(result)
-              notifyWebBiometricResult(true, "")
+              val verified = nativeNotifyBiometricUnlocked(nonce)
+              pendingChallengeNonce = ""
+              notifyWebBiometricResult(verified, if (verified) "" else "Challenge verification failed")
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
               super.onAuthenticationError(errorCode, errString)
+              pendingChallengeNonce = ""
               notifyWebBiometricResult(false, errString.toString())
             }
 
             override fun onAuthenticationFailed() {
               super.onAuthenticationFailed()
-              notifyWebBiometricResult(false, "Biometric mismatch")
+              // Prompt remains active for retry; do not prematurely unlock or cancel UI state.
             }
           }
         )
@@ -200,6 +223,7 @@ class MainActivity : TauriActivity() {
         @Suppress("DEPRECATION")
         startActivityForResult(confirmIntent, REQ_CONFIRM_DEVICE_CREDENTIAL)
       } else {
+        pendingChallengeNonce = ""
         notifyWebBiometricResult(false, "Device lock screen is not set up")
       }
     }
@@ -207,25 +231,50 @@ class MainActivity : TauriActivity() {
 
   private fun notifyWebBiometricResult(ok: Boolean, errMsg: String) {
     val webView = tauriWebView ?: return
-    val escaped = errMsg
-      .replace("\\", "\\\\")
-      .replace("'", "\\'")
-      .replace("\n", " ")
+    val quotedErr = org.json.JSONObject.quote(errMsg)
     webView.post {
       webView.evaluateJavascript(
-        "window.__onKronisAndroidBiometricResult && window.__onKronisAndroidBiometricResult($ok, '$escaped')",
+        "window.__onKronisAndroidBiometricResult && window.__onKronisAndroidBiometricResult($ok, $quotedErr)",
         null
       )
     }
   }
 
+  private fun isTrustedWebOrigin(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val lower = url.lowercase()
+    return lower.startsWith("http://tauri.localhost") ||
+      lower.startsWith("https://tauri.localhost") ||
+      lower.startsWith("tauri://localhost") ||
+      lower.startsWith("app://")
+  }
+
   inner class KronisAndroidSecurityBridge {
     @JavascriptInterface
-    fun isBiometricAvailable(): Boolean = isNativeBiometricsAvailable()
+    fun isBiometricAvailable(): Boolean {
+      var trusted = false
+      val latch = java.util.concurrent.CountDownLatch(1)
+      runOnUiThread {
+        trusted = isTrustedWebOrigin(tauriWebView?.url)
+        latch.countDown()
+      }
+      try {
+        latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
+      } catch (_: InterruptedException) {
+        return false
+      }
+      return if (trusted) isNativeBiometricsAvailable() else false
+    }
 
     @JavascriptInterface
-    fun promptBiometricUnlock(reason: String?) {
-      triggerNativeBiometricPrompt(reason ?: "Unlock Kronis")
+    fun promptBiometricUnlock(reason: String?, challengeNonce: String?) {
+      runOnUiThread {
+        if (!isTrustedWebOrigin(tauriWebView?.url)) {
+          notifyWebBiometricResult(false, "Untrusted origin")
+          return@runOnUiThread
+        }
+        triggerNativeBiometricPrompt(reason ?: "Unlock Kronis", challengeNonce ?: "")
+      }
     }
   }
 }

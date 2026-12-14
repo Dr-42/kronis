@@ -248,8 +248,9 @@ export default defineComponent({
 }
 
 .pattern-svg {
-  width: 210px;
-  height: 210px;
+  width: min(210px, 100%);
+  height: auto;
+  aspect-ratio: 1 / 1;
   touch-action: none;
   user-select: none;
   border-radius: 14px;

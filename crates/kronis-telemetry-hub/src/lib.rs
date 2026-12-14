@@ -12,7 +12,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const DEFAULT_HUB_ADDR: &str = "0.0.0.0:11210";
-pub const MAX_FRAME_BYTES: usize = 67_108_864; // 64 MiB
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const MAX_CONCURRENT_HUB_CONNS: usize = 32;
+const MIN_VALID_TS_MS: i64 = 1_577_836_800_000; // 2020-01-01
+const MAX_VALID_TS_MS: i64 = 4_102_444_800_000; // 2100-01-01
 
 #[derive(Debug, Error)]
 pub enum HubError {
@@ -343,7 +346,7 @@ fn batch_unix_day(batch: &TelemetryBatch) -> i64 {
             .or(batch.sent_at_ms),
         _ => batch.sent_at_ms,
     };
-    let unix_secs = match ts_ms {
+    let unix_secs = match ts_ms.filter(|&ms| (MIN_VALID_TS_MS..=MAX_VALID_TS_MS).contains(&ms)) {
         Some(ms) => ms.div_euclid(1_000),
         None => SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -538,13 +541,23 @@ pub async fn serve_listener(
     data_dir: PathBuf,
     require_signature: bool,
 ) -> Result<(), HubError> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HUB_CONNS));
     loop {
         let (stream, _addr) = listener.accept().await?;
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
         let dir = data_dir.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(stream, &dir, require_signature).await;
+            let _permit = permit;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                handle_connection(stream, &dir, require_signature),
+            )
+            .await;
         });
     }
+    Ok(())
 }
 
 pub async fn run_hub(config: HubConfig) -> Result<(), HubError> {

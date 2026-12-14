@@ -5,8 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::{Local, TimeZone, Timelike};
-use kronis_core::{timeblocks::TimeBlockRecord, types::WorkoutRoutePayload, KronisDb};
+use chrono::{Local, NaiveDate, TimeZone, Timelike};
+use kronis_core::{
+    timeblocks::TimeBlockRecord,
+    types::{now_ms, DailyHealthSummaryPayload, Node, WorkoutRoutePayload, WorkoutSessionPayload},
+    KronisDb,
+};
 use serde::{Deserialize, Serialize};
 
 const BUCKET_MS: i64 = 900_000; // 15-minute rollups
@@ -80,6 +84,15 @@ impl PhysioBucket {
         self.worn_total += other.worn_total;
         self.total_events += other.total_events;
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthRollupPayload {
+    pub date: String,
+    pub device_id: String,
+    pub total_events: u64,
+    #[serde(default)]
+    pub buckets: BTreeMap<i64, PhysioBucket>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -196,15 +209,24 @@ pub struct HealthTelemetrySeriesDto {
     pub summary: HealthPhysioSummaryDto,
 }
 
-fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            collect_jsonl_files(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_jsonl_files(&p, out, depth + 1);
+        } else if meta.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             out.push(p);
         }
     }
@@ -227,17 +249,17 @@ fn load_and_update_cache(data_dir: &Path) -> HealthTelemetryCache {
     }
 
     let mut files = Vec::new();
-    collect_jsonl_files(&telemetry_root, &mut files);
+    collect_jsonl_files(&telemetry_root, &mut files, 0);
     files.sort();
 
     let mut dirty = false;
     for path in files {
         let path_key = path.to_string_lossy().to_string();
         let prev_offset = cache.offsets.get(&path_key).copied().unwrap_or(0);
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.len() <= prev_offset {
+        if meta.file_type().is_symlink() || meta.len() <= prev_offset {
             continue;
         }
         let Ok(mut file) = File::open(&path) else {
@@ -251,8 +273,9 @@ fn load_and_update_cache(data_dir: &Path) -> HealthTelemetryCache {
         let mut cursor = prev_offset;
         let mut line = String::new();
         loop {
+            use std::io::Read as _;
             line.clear();
-            let Ok(n) = reader.read_line(&mut line) else {
+            let Ok(n) = (&mut reader).take(1_048_576).read_line(&mut line) else {
                 break;
             };
             if n == 0 {
@@ -260,7 +283,7 @@ fn load_and_update_cache(data_dir: &Path) -> HealthTelemetryCache {
             }
             cursor += n as u64;
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.len() >= 1_048_500 {
                 continue;
             }
             let Ok(batch) = serde_json::from_str::<FastBatch>(trimmed) else {
@@ -368,9 +391,153 @@ fn load_and_update_cache(data_dir: &Path) -> HealthTelemetryCache {
     if dirty
         && let Ok(json) = serde_json::to_string(&cache)
     {
-        let _ = std::fs::write(&cache_path, json);
+        let _ = kronis_sync::write_private_file(&cache_path, json.as_bytes());
     }
     cache
+}
+
+pub fn upsert_local_health_rollups(
+    db: &KronisDb,
+    data_dir: &Path,
+    owner: &str,
+    space: &str,
+    local_device_id: &str,
+) -> usize {
+    let cache = load_and_update_cache(data_dir);
+    let mut by_date: BTreeMap<String, BTreeMap<i64, PhysioBucket>> = BTreeMap::new();
+    for (ts_ms, bucket) in &cache.buckets {
+        if bucket.hr_count == 0
+            && bucket.steps_delta == 0
+            && bucket.motion_count == 0
+            && bucket.worn_total == 0
+        {
+            continue;
+        }
+        let Some(dt) = Local.timestamp_millis_opt(*ts_ms).single() else {
+            continue;
+        };
+        let date = dt.date_naive().format("%Y-%m-%d").to_string();
+        by_date
+            .entry(date)
+            .or_default()
+            .insert(*ts_ms, bucket.clone());
+    }
+
+    let mut written = 0usize;
+    let now = now_ms();
+    for (date, buckets) in by_date {
+        let total_events: u64 = buckets.values().map(|b| b.total_events + b.hr_count).sum();
+        let id = format!("hroll:{space}:{local_device_id}:{date}");
+        if let Ok(Some(existing)) = db.get_node(&id)
+            && let Ok(parsed) = serde_json::from_value::<HealthRollupPayload>(existing.payload)
+            && parsed.total_events == total_events
+            && parsed.buckets.len() == buckets.len()
+        {
+            continue;
+        }
+        let payload = HealthRollupPayload {
+            date,
+            device_id: local_device_id.to_string(),
+            total_events,
+            buckets,
+        };
+        let Ok(payload_val) = serde_json::to_value(&payload) else {
+            continue;
+        };
+        let created_at = db
+            .get_node(&id)
+            .ok()
+            .flatten()
+            .map(|n| n.created_at)
+            .unwrap_or(now);
+        let node = Node {
+            id,
+            kind: "HealthTelemetryRollup".to_string(),
+            space: space.to_string(),
+            owner: owner.to_string(),
+            created_at,
+            updated_at: now,
+            deleted: false,
+            payload: payload_val,
+        };
+        if db.upsert_node(&node).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
+pub struct CrdtHealthInputs {
+    pub route_hr_points: Vec<(i64, f64)>,
+    pub synced_buckets: BTreeMap<i64, PhysioBucket>,
+    pub daily_summaries: Vec<DailyHealthSummaryPayload>,
+    pub workout_sessions: Vec<WorkoutSessionPayload>,
+}
+
+pub fn extract_crdt_health_inputs(
+    db: &KronisDb,
+    space: &str,
+    local_device_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> CrdtHealthInputs {
+    let route_hr_points = extract_route_hr_points(db, space, start_ms, end_ms);
+    let mut synced_buckets: BTreeMap<i64, PhysioBucket> = BTreeMap::new();
+    let mut daily_summaries: Vec<DailyHealthSummaryPayload> = Vec::new();
+    let mut workout_sessions: Vec<WorkoutSessionPayload> = Vec::new();
+
+    if let Ok(rollup_nodes) = db.list_nodes_by_kind("HealthTelemetryRollup", space) {
+        let mut by_dev_bucket: HashMap<(i64, String), PhysioBucket> = HashMap::new();
+        for n in rollup_nodes {
+            if let Ok(rp) = serde_json::from_value::<HealthRollupPayload>(n.payload) {
+                if rp.device_id == local_device_id {
+                    continue;
+                }
+                for (ts_ms, b) in rp.buckets {
+                    if ts_ms + BUCKET_MS < start_ms || ts_ms > end_ms {
+                        continue;
+                    }
+                    by_dev_bucket
+                        .entry((ts_ms, rp.device_id.clone()))
+                        .and_modify(|prev| {
+                            if b.total_events > prev.total_events || b.hr_count > prev.hr_count {
+                                *prev = b.clone();
+                            }
+                        })
+                        .or_insert(b);
+                }
+            }
+        }
+        for ((ts_ms, _), b) in by_dev_bucket {
+            synced_buckets.entry(ts_ms).or_default().merge_from(&b);
+        }
+    }
+
+    if let Ok(daily_nodes) = db.list_nodes_by_kind("DailyHealthSummary", space) {
+        for n in daily_nodes {
+            if let Ok(p) = serde_json::from_value::<DailyHealthSummaryPayload>(n.payload) {
+                daily_summaries.push(p);
+            }
+        }
+    }
+
+    if let Ok(wk_nodes) = db.list_nodes_by_kind("WorkoutSession", space) {
+        for n in wk_nodes {
+            if let Ok(w) = serde_json::from_value::<WorkoutSessionPayload>(n.payload) {
+                let w_end = w.end_ms.unwrap_or(end_ms);
+                if w_end >= start_ms && w.start_ms <= end_ms {
+                    workout_sessions.push(w);
+                }
+            }
+        }
+    }
+
+    CrdtHealthInputs {
+        route_hr_points,
+        synced_buckets,
+        daily_summaries,
+        workout_sessions,
+    }
 }
 
 pub fn extract_route_hr_points(
@@ -399,18 +566,79 @@ pub fn extract_route_hr_points(
 
 pub fn build_health_telemetry_series_from_data(
     data_dir: &Path,
-    route_hr_points: Vec<(i64, f64)>,
+    crdt_inputs: CrdtHealthInputs,
     blocks: Vec<TimeBlockRecord>,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<HealthTelemetrySeriesDto, String> {
     let mut cache = load_and_update_cache(data_dir);
 
-    for (ts_ms, bpm) in route_hr_points {
+    for (ts_ms, synced_bucket) in crdt_inputs.synced_buckets {
+        cache
+            .buckets
+            .entry(ts_ms)
+            .or_default()
+            .merge_from(&synced_bucket);
+    }
+
+    for (ts_ms, bpm) in crdt_inputs.route_hr_points {
         let key = bucket_key(ts_ms);
         let b = cache.buckets.entry(key).or_default();
         if b.hr_count == 0 {
             b.record_hr(bpm);
+        }
+    }
+
+    // Fallback for WorkoutSessions that have HR summary without granular route/telemetry points
+    for w in crdt_inputs.workout_sessions {
+        if let Some(avg) = w.avg_hr_bpm.filter(|v| (30.0..=230.0).contains(v)) {
+            let mid = ((w.start_ms + w.end_ms.unwrap_or(w.start_ms)) / 2).clamp(start_ms, end_ms);
+            let key = bucket_key(mid);
+            let b = cache.buckets.entry(key).or_default();
+            if b.hr_count == 0 {
+                b.record_hr(avg);
+                if let Some(mx) = w.max_hr_bpm.filter(|v| (30.0..=230.0).contains(v)) {
+                    b.hr_max = b.hr_max.max(mx);
+                }
+            }
+        }
+    }
+
+    // Fallback for synced DailyHealthSummary nodes when no continuous bucket HR exists on that date
+    for day in crdt_inputs.daily_summaries {
+        let Some(avg_bpm) = day.avg_hr_bpm.filter(|v| (30.0..=230.0).contains(v)) else {
+            continue;
+        };
+        let Ok(parsed_date) = NaiveDate::parse_from_str(&day.date, "%Y-%m-%d") else {
+            continue;
+        };
+        let Some(day_start_dt) = parsed_date
+            .and_hms_opt(0, 0, 0)
+            .and_then(|ndt| Local.from_local_datetime(&ndt).single())
+        else {
+            continue;
+        };
+        let day_start_ms = day_start_dt.timestamp_millis();
+        let day_end_ms = day_start_ms + 86_400_000;
+        if day_end_ms < start_ms || day_start_ms > end_ms {
+            continue;
+        }
+        let has_hr_for_day = cache
+            .buckets
+            .range(bucket_key(day_start_ms)..=bucket_key(day_end_ms))
+            .any(|(ts, b)| *ts >= day_start_ms && *ts < day_end_ms && b.hr_count > 0);
+        if has_hr_for_day {
+            continue;
+        }
+        let anchor_ms = (day_start_ms + 43_200_000).clamp(start_ms, end_ms);
+        let key = bucket_key(anchor_ms);
+        let b = cache.buckets.entry(key).or_default();
+        b.record_hr(avg_bpm);
+        if let Some(min_bpm) = day.min_hr_bpm.filter(|v| (30.0..=230.0).contains(v)) {
+            b.hr_min = b.hr_min.min(min_bpm);
+        }
+        if let Some(max_bpm) = day.max_hr_bpm.filter(|v| (30.0..=230.0).contains(v)) {
+            b.hr_max = b.hr_max.max(max_bpm);
         }
     }
 
@@ -608,4 +836,37 @@ pub fn build_health_telemetry_series_from_data(
         activity_physiology,
         summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn merges_crdt_rollup_and_daily_summary_hr_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("kronis_hr_ana_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = KronisDb::open(&dir.join("kronis.db")).unwrap();
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let now = now_ms();
+        db.record_health_metrics("dr42", "private", &today, Some(1200), 0, &[68.0, 92.0], false, 70.0, now)
+            .unwrap();
+
+        let start = now - 86_400_000;
+        let end = now + 3_600_000;
+        let inputs = extract_crdt_health_inputs(&db, "private", "local-dev", start, end);
+        let dto = build_health_telemetry_series_from_data(&dir, inputs, vec![], start, end)
+            .expect("build telemetry series");
+        assert!(dto.summary.hr_samples_total >= 1);
+        assert!(dto.summary.mean_hr_bpm.is_some());
+        assert!(!dto.hr_series.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

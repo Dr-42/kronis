@@ -71,15 +71,19 @@ pub fn resolve_crsqlite_path() -> Option<PathBuf> {
         }
     }
 
-    let mut candidates = vec![
-        PathBuf::from(".cache/crsqlite/crsqlite.so"),
-        PathBuf::from("../.cache/crsqlite/crsqlite.so"),
-        PathBuf::from("../../.cache/crsqlite/crsqlite.so"),
-        PathBuf::from(".cache/crsqlite-android/crsqlite.so"),
+    let mut candidates = Vec::new();
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(PathBuf::from(".cache/crsqlite/crsqlite.so"));
+        candidates.push(PathBuf::from("../.cache/crsqlite/crsqlite.so"));
+        candidates.push(PathBuf::from("../../.cache/crsqlite/crsqlite.so"));
+        candidates.push(PathBuf::from(".cache/crsqlite-android/crsqlite.so"));
+    }
+    candidates.extend([
         PathBuf::from("/usr/local/lib/crsqlite.so"),
         PathBuf::from("/usr/lib/crsqlite.so"),
         PathBuf::from("/usr/lib64/crsqlite.so"),
-    ];
+    ]);
 
     if let Ok(ld_paths) = std::env::var("LD_LIBRARY_PATH") {
         for dir in ld_paths.split(':').filter(|s| !s.is_empty()) {

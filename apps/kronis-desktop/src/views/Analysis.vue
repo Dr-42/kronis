@@ -134,7 +134,13 @@
           <div class="hk-tile">
             <div class="hk-label">Rest P10 / Mean / Peak HR</div>
             <div class="hk-val mono">
-              {{ healthTelemetry?.summary.resting_hr_p10 ? Math.round(healthTelemetry.summary.resting_hr_p10) : '—' }} /
+              {{
+                healthTelemetry?.summary.resting_hr_p10
+                  ? Math.round(healthTelemetry.summary.resting_hr_p10)
+                  : healthTelemetry?.summary.min_hr_bpm
+                    ? Math.round(healthTelemetry.summary.min_hr_bpm)
+                    : '—'
+              }} /
               {{ healthTotals.avgHr !== null ? Math.round(healthTotals.avgHr) : (healthTelemetry?.summary.mean_hr_bpm ? Math.round(healthTelemetry.summary.mean_hr_bpm) : '—') }} /
               {{ healthTotals.maxHr !== null ? Math.round(healthTotals.maxHr) : (healthTelemetry?.summary.max_hr_bpm ? Math.round(healthTelemetry.summary.max_hr_bpm) : '—') }} bpm
             </div>
@@ -420,7 +426,7 @@ export default defineComponent({
       }
     },
     async onToggleHealth() {
-      if (this.includeHealth && !this.fitnessSnapshot && this.isValidRange) {
+      if (this.includeHealth && (!this.fitnessSnapshot || !this.healthTelemetry) && this.isValidRange) {
         await this.fetchAnalysis();
       }
     },

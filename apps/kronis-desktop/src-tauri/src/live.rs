@@ -39,6 +39,7 @@ use tokio::{
 
 use crate::{
     commands::{collect_activity_types_with_counts, human_activity_label, resolve_inference_in_db},
+    health_analytics::upsert_local_health_rollups,
     sun::{cached_sun_hours_or_fallback, refresh_sun_cache},
     theme::{
         default_system_one_url, load_mesh_config_file, load_settings_file, resolve_effective_theme,
@@ -236,6 +237,7 @@ pub struct LiveRuntime {
     presence_last_write_ms: Mutex<HashMap<String, i64>>,
     alert_first_seen_ms: Mutex<HashMap<String, i64>>,
     alert_notified_os: Mutex<HashSet<String>>,
+    active_linux_notifs: Mutex<HashMap<String, u32>>,
     last_peer_sync_ms: Mutex<i64>,
     last_phone_gps_ms: Mutex<i64>,
     last_known_coord: Mutex<Option<(f64, f64, i64)>>,
@@ -257,6 +259,7 @@ impl LiveRuntime {
         hub_addr: String,
         location_zone: String,
     ) -> Arc<Self> {
+        let _ = crate::security::load_or_create_ipc_token(&data_dir);
         let initial = LiveTelemetryDto {
             hub_addr,
             sync_addr: "0.0.0.0:11204".to_string(),
@@ -285,11 +288,13 @@ impl LiveRuntime {
             presence_last_write_ms: Mutex::new(HashMap::new()),
             alert_first_seen_ms: Mutex::new(HashMap::new()),
             alert_notified_os: Mutex::new(HashSet::new()),
+            active_linux_notifs: Mutex::new(HashMap::new()),
             last_peer_sync_ms: Mutex::new(0),
             last_phone_gps_ms: Mutex::new(0),
             last_known_coord: Mutex::new(None),
             system_one_client: reqwest::Client::builder()
                 .timeout(Duration::from_millis(2_500))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             app_handle: std::sync::Mutex::new(None),
@@ -493,6 +498,56 @@ impl LiveRuntime {
         applied_total
     }
 
+    pub async fn dismiss_os_notifications_except(&self, keep_inf_id: Option<&str>) {
+        let mut to_close: Vec<u32> = Vec::new();
+        {
+            let mut active = self.active_linux_notifs.lock().await;
+            let keys: Vec<String> = active
+                .keys()
+                .filter(|k| Some(k.as_str()) != keep_inf_id)
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(nid) = active.remove(&k)
+                    && nid > 0
+                {
+                    to_close.push(nid);
+                }
+            }
+        }
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        for nid in to_close {
+            let nid_str = nid.to_string();
+            tokio::spawn(async move {
+                let _ = tokio::process::Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.Notifications",
+                        "--object-path",
+                        "/org/freedesktop/Notifications",
+                        "--method",
+                        "org.freedesktop.Notifications.CloseNotification",
+                        &nid_str,
+                    ])
+                    .output()
+                    .await;
+            });
+        }
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        let _ = to_close;
+    }
+
+    pub async fn broadcast_alert_resolution(self: &Arc<Self>) {
+        clear_pending_alert(&self.data_dir);
+        self.dismiss_os_notifications_except(None).await;
+        let _ = self.evaluate_priority_alert().await;
+        let _ = self.sync_peers_now().await;
+        let _ = self.evaluate_priority_alert().await;
+        self.emit_event("kronis-updated", &now_ms());
+    }
+
     pub async fn run_once(
         self: &Arc<Self>,
         force_inference: bool,
@@ -571,7 +626,7 @@ impl LiveRuntime {
         }
 
         let mut files = Vec::new();
-        collect_jsonl_files(&telemetry_root, &mut files);
+        collect_jsonl_files(&telemetry_root, &mut files, 0);
         files.sort();
 
         let mut new_batches = 0u64;
@@ -584,10 +639,10 @@ impl LiveRuntime {
                 offsets.get(&path).copied().unwrap_or(0)
             };
 
-            let Ok(meta) = std::fs::metadata(&path) else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.len() <= prev_offset {
+            if meta.file_type().is_symlink() || meta.len() <= prev_offset {
                 continue;
             }
 
@@ -603,8 +658,9 @@ impl LiveRuntime {
             let mut line = String::new();
 
             loop {
+                use std::io::Read as _;
                 line.clear();
-                let Ok(n) = reader.read_line(&mut line) else {
+                let Ok(n) = (&mut reader).take(1_048_576).read_line(&mut line) else {
                     break;
                 };
                 if n == 0 {
@@ -612,7 +668,7 @@ impl LiveRuntime {
                 }
                 cursor += n as u64;
                 let trimmed = line.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || trimmed.len() >= 1_048_500 {
                     continue;
                 }
                 let Ok(batch) = serde_json::from_str::<TelemetryBatch>(trimmed) else {
@@ -629,6 +685,19 @@ impl LiveRuntime {
 
             let mut offsets = self.file_offsets.lock().await;
             offsets.insert(path, cursor);
+        }
+
+        if new_batches > 0 {
+            let owner = self.owner.lock().await.clone();
+            let space = self.space.lock().await.clone();
+            let db = self.db.lock().await;
+            let _ = upsert_local_health_rollups(
+                &db,
+                &self.data_dir,
+                &owner,
+                &space,
+                &self.device_id,
+            );
         }
 
         (new_batches, new_events, watch_mutated_graph)
@@ -701,11 +770,13 @@ impl LiveRuntime {
             for ev in batch.events {
                 count += 1;
                 match ev.kind.as_str() {
-                    "heart_rate" => {
+                    "heart_rate" | "hr" => {
                         if let Some(bpm) = ev.value.or_else(|| ev.values.first().copied())
-                            && bpm > 0.0 {
-                                hr_samples.push(bpm);
-                            }
+                            && (30.0..=230.0).contains(&bpm)
+                        {
+                            hr_samples.push(bpm);
+                            self.status.lock().await.latest_hr_bpm = Some(bpm);
+                        }
                     }
                     "steps" => {
                         if let Some(sc) = ev.value.or_else(|| ev.values.first().copied())
@@ -1651,6 +1722,9 @@ impl LiveRuntime {
             clear_pending_alert(&self.data_dir);
         }
 
+        self.dismiss_os_notifications_except(next_alert.as_ref().map(|a| a.inference_id.as_str()))
+            .await;
+
         let mut changed = false;
         {
             let mut st = self.status.lock().await;
@@ -1689,7 +1763,7 @@ impl LiveRuntime {
         let summary = format!("Kronis: Switch to {}? ({pct}%)", alert.title);
         let body = format!("{from_part} → {} · {prio_tag}", alert.title);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
         {
             let rt = Arc::clone(self);
             let inf_id = alert.inference_id.clone();
@@ -1698,10 +1772,12 @@ impl LiveRuntime {
             let sync_hint = format!("string:x-canonical-private-synchronous:kronis-block-{inf_id}");
 
             tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
                 let mut cmd = tokio::process::Command::new("notify-send");
                 cmd.args([
                     "-a",
                     "Kronis",
+                    "-p",
                     "-u",
                     urgency,
                     "-h",
@@ -1710,58 +1786,73 @@ impl LiveRuntime {
                     "accept=Accept",
                     "-A",
                     "reject=Wrong label",
+                    "--",
                     &summary,
                     &body,
-                ]);
-                let Ok(Ok(output)) =
-                    tokio::time::timeout(Duration::from_secs(120), cmd.output()).await
-                else {
+                ])
+                .stdout(std::process::Stdio::piped());
+
+                let Ok(mut child) = cmd.spawn() else {
                     return;
                 };
+                let Some(stdout) = child.stdout.take() else {
+                    return;
+                };
+                let mut lines = tokio::io::BufReader::new(stdout).lines();
 
+                let mut choice = String::new();
+                if let Ok(Ok(Some(first_line))) =
+                    tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
                 {
-                    let choice = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if choice == "accept" || choice == "reject" {
-                        let accept = choice == "accept";
-                        let owner = rt.owner.lock().await.clone();
-                        let space = rt.space.lock().await.clone();
-                        let ts = now_ms();
-                        let resolved = {
-                            let db = rt.db.lock().await;
-                            resolve_inference_in_db(&db, &owner, &space, &inf_id, accept, ts)
-                                .is_ok()
-                        };
-                        if resolved {
-                            clear_pending_alert(&rt.data_dir);
-                            let _ = rt
-                                .touch_device_presence(
-                                    &rt.device_id,
-                                    &rt.device_name,
-                                    &rt.device_kind,
-                                    Some("0.0.0.0:11204".to_string()),
-                                    true,
-                                )
-                                .await;
-                            let _ = rt.sync_peers_now().await;
-                            let _ = rt.evaluate_priority_alert().await;
-                            rt.emit_event("kronis-updated", &now_ms());
+                    let trimmed = first_line.trim();
+                    if let Ok(nid) = trimmed.parse::<u32>() {
+                        rt.active_linux_notifs
+                            .lock()
+                            .await
+                            .insert(inf_id.clone(), nid);
+                        if let Ok(Ok(Some(action_line))) =
+                            tokio::time::timeout(Duration::from_secs(120), lines.next_line()).await
+                        {
+                            choice = action_line.trim().to_string();
                         }
+                    } else if trimmed == "accept" || trimmed == "reject" {
+                        choice = trimmed.to_string();
                     }
+                }
+                rt.active_linux_notifs.lock().await.remove(&inf_id);
+
+                if choice == "accept" || choice == "reject" {
+                    let accept = choice == "accept";
+                    let owner = rt.owner.lock().await.clone();
+                    let space = rt.space.lock().await.clone();
+                    let ts = now_ms();
+                    let resolved = {
+                        let db = rt.db.lock().await;
+                        resolve_inference_in_db(&db, &owner, &space, &inf_id, accept, ts).is_ok()
+                    };
+                    if resolved {
+                        let _ = rt
+                            .touch_device_presence(
+                                &rt.device_id,
+                                &rt.device_name,
+                                &rt.device_kind,
+                                Some("0.0.0.0:11204".to_string()),
+                                true,
+                            )
+                            .await;
+                        rt.broadcast_alert_resolution().await;
+                    }
+                } else {
+                    let _ = child.kill().await;
                 }
             });
         }
 
         #[cfg(target_os = "android")]
         {
-            if let Some(app) = self.clone_app_handle() {
-                use tauri_plugin_notification::NotificationExt;
-                let _ = app
-                    .notification()
-                    .builder()
-                    .title(&summary)
-                    .body(&body)
-                    .show();
-            }
+            // Android suggestion notifications are posted and canceled by KronisDaemonService
+            // via ALERT_NOTIFICATION_ID so mesh resolution on any device dismisses them cleanly.
+            let _ = (&summary, &body);
         }
 
         #[cfg(all(not(target_os = "linux"), not(target_os = "android")))]
@@ -2082,6 +2173,9 @@ pub fn spawn_background_services(
                     let db = merge_rt.db.lock().await;
                     let _ = db.merge_adjacent_same_type_blocks(&space, 60_000);
                 }
+                let _ = merge_rt.evaluate_priority_alert().await;
+                let _ = merge_rt.refresh_synced_theme().await;
+                merge_rt.emit_event("kronis-updated", &now_ms());
                 forward_wake.notify_one();
             }
         });
@@ -2146,15 +2240,24 @@ fn hub_event_to_ai(ev: &HubEvent) -> AiEvent {
     }
 }
 
-fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            collect_jsonl_files(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_jsonl_files(&p, out, depth + 1);
+        } else if meta.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             out.push(p);
         }
     }
@@ -2338,7 +2441,9 @@ async fn handle_widget_http(
         return;
     }
 
-    // Drain HTTP headers until blank line with line & size bounds
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut auth_header: Option<String> = None;
     let mut line = String::new();
     for _ in 0..64 {
         line.clear();
@@ -2347,6 +2452,16 @@ async fn handle_widget_http(
             Ok(Ok(n)) if n > 0 && line.len() <= 8192 => {
                 if line == "\r\n" || line == "\n" {
                     break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    match key.as_str() {
+                        "host" => host_header = Some(val),
+                        "origin" => origin_header = Some(val),
+                        "authorization" => auth_header = Some(val),
+                        _ => {}
+                    }
                 }
             }
             _ => break,
@@ -2361,8 +2476,41 @@ async fn handle_widget_http(
         .unwrap_or((raw_target, ""));
     let query = parse_query(query_str);
 
-    if method == "OPTIONS" {
-        let _ = write_http_json(&mut stream, 204, "").await;
+    if let Some(ref origin) = origin_header
+        && !origin.is_empty()
+    {
+        let _ = write_http_json(&mut stream, 403, r#"{"error":"cross_origin_forbidden"}"#).await;
+        return;
+    }
+    if let Some(ref host) = host_header {
+        let h = host.to_ascii_lowercase();
+        let valid_host = h.starts_with("127.0.0.1")
+            || h.starts_with("localhost")
+            || h.starts_with("[::1]");
+        if !valid_host {
+            let _ = write_http_json(&mut stream, 403, r#"{"error":"invalid_host"}"#).await;
+            return;
+        }
+    }
+
+    let expected_token = crate::security::load_or_create_ipc_token(&runtime.data_dir)
+        .unwrap_or_default();
+    let supplied_token = auth_header
+        .as_deref()
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_token.is_empty() || supplied_token != expected_token {
+        let _ = write_http_json(&mut stream, 401, r#"{"error":"unauthorized"}"#).await;
+        return;
+    }
+
+    let mutating_route = matches!(
+        path,
+        "/ai-pass" | "/reload" | "/sync" | "/gps" | "/static-zone" | "/switch" | "/resolve"
+    );
+    if mutating_route && method != "POST" {
+        let _ = write_http_json(&mut stream, 405, r#"{"error":"method_not_allowed"}"#).await;
         return;
     }
 
@@ -2655,7 +2803,6 @@ async fn handle_widget_http(
                     resolve_inference_in_db(&db, &owner, &space, inf_id, accept, ts).is_ok()
                 };
                 if resolved {
-                    clear_pending_alert(&runtime.data_dir);
                     let _ = runtime
                         .touch_device_presence(
                             &runtime.device_id,
@@ -2665,10 +2812,9 @@ async fn handle_widget_http(
                             true,
                         )
                         .await;
-                    let _ = runtime.evaluate_priority_alert().await;
+                    runtime.broadcast_alert_resolution().await;
                     runtime.refresh_gps_hub_hint().await;
                     runtime.wake_notify.notify_one();
-                    runtime.emit_event("kronis-updated", &now_ms());
                 }
             }
             let status = runtime.widget_status().await;
@@ -2686,10 +2832,15 @@ async fn write_http_json(stream: &mut TcpStream, code: u16, body: &str) -> std::
     let reason = match code {
         200 => "OK",
         204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
         _ => "Not Found",
     };
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;

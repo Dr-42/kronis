@@ -16,7 +16,9 @@ pub struct SunHoursDto {
 
 #[derive(Debug, Deserialize)]
 struct IpApiResponse {
+    #[serde(alias = "latitude")]
     lat: Option<f64>,
+    #[serde(alias = "longitude")]
     lon: Option<f64>,
 }
 
@@ -85,11 +87,12 @@ fn parse_sun_time(today: NaiveDate, raw: &str) -> Option<i64> {
 async fn fetch_sun_hours_online() -> Result<SunHoursDto, String> {
     let client = Client::builder()
         .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
     let loc: IpApiResponse = client
-        .get("http://ip-api.com/json/")
+        .get("https://ipwho.is/")
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -168,6 +171,7 @@ pub async fn refresh_sun_cache() -> SunHoursDto {
 }
 
 #[tauri::command]
-pub async fn get_sun_hours() -> Result<SunHoursDto, String> {
+pub async fn get_sun_hours(state: tauri::State<'_, crate::commands::AppState>) -> Result<SunHoursDto, String> {
+    crate::security::require_unlocked(&state).await?;
     Ok(refresh_sun_cache().await)
 }

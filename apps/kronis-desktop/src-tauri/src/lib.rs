@@ -117,7 +117,7 @@ fn is_external_daemon_running() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
 }
 
-fn spawn_daemon_ui_bridge(app: tauri::AppHandle) {
+fn spawn_daemon_ui_bridge(app: tauri::AppHandle, data_dir: PathBuf) {
     tauri::async_runtime::spawn(async move {
         let Ok(client) = reqwest::Client::builder()
             .timeout(Duration::from_millis(900))
@@ -128,7 +128,11 @@ fn spawn_daemon_ui_bridge(app: tauri::AppHandle) {
         let mut last_hash = String::new();
         let mut last_alert_id: Option<String> = None;
         loop {
-            if let Ok(resp) = client.get("http://127.0.0.1:11214/telemetry").send().await
+            let mut req = client.get("http://127.0.0.1:11214/telemetry");
+            if let Some(tok) = security::read_ipc_token(&data_dir) {
+                req = req.bearer_auth(tok);
+            }
+            if let Ok(resp) = req.send().await
                 && let Ok(dto) = resp.json::<LiveTelemetryDto>().await {
                     let alert_id = dto.pending_alert.as_ref().map(|a| a.inference_id.clone());
                     if alert_id != last_alert_id {
@@ -155,6 +159,24 @@ fn spawn_daemon_ui_bridge(app: tauri::AppHandle) {
 
 #[cfg(target_os = "android")]
 static ANDROID_DAEMON_RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_dr42_kronis_MainActivity_nativeNotifyBiometricUnlocked(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    nonce_jstr: jni::objects::JString,
+) -> jni::sys::jboolean {
+    let nonce: String = match env.get_string(&nonce_jstr) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    if security::verify_and_record_native_biometric_nonce(&nonce) {
+        1
+    } else {
+        0
+    }
+}
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -199,7 +221,7 @@ pub fn run() {
 
             let daemon_managed = is_external_daemon_running();
             if daemon_managed {
-                spawn_daemon_ui_bridge(handle.clone());
+                spawn_daemon_ui_bridge(handle.clone(), core.data_dir.clone());
             } else {
                 let core_spawn = core.clone();
                 tauri::async_runtime::spawn(async move {
@@ -249,6 +271,7 @@ pub fn run() {
             security::get_device_lock_state,
             security::configure_device_lock,
             security::verify_device_unlock,
+            security::begin_android_biometric_challenge,
             security::complete_android_biometric_unlock,
             security::lock_app_now,
             commands::get_fitness_snapshot,

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{Result, SyncError};
-use crate::identity::{urlencoding_encode, user_hash_from_sub};
+use crate::identity::{urlencoding_encode, user_hash_from_sub, write_private_file};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthConfig {
@@ -40,9 +40,31 @@ pub struct GoogleClaims {
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
+    pub email_verified: Option<bool>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub picture: Option<String>,
+    #[serde(default)]
+    pub iss: Option<String>,
+    #[serde(default)]
+    pub aud: Option<String>,
+    #[serde(default)]
+    pub exp: Option<i64>,
+}
+
+pub fn sanitize_avatar_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if !trimmed.starts_with("https://") {
+        return None;
+    }
+    Some(trimmed)
 }
 
 /// Locally cached identity bootstrapped once from Google OAuth (or offline seed).
@@ -105,19 +127,14 @@ impl AccountRegistry {
                     "offline".to_string()
                 };
             }
+            acc.avatar_url = sanitize_avatar_url(acc.avatar_url.take());
         }
         Ok(reg)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(path, raw)?;
-        Ok(())
+        write_private_file(path, raw.as_bytes())
     }
 
     pub fn active_account(&self) -> Option<&LocalAccount> {
@@ -190,8 +207,21 @@ pub fn issue_session_token(
     )
 }
 
-/// Verifies a session token issued by `issue_session_token` and returns the embedded `user_hash`.
+pub const SESSION_TOKEN_TTL_SECS: i64 = 86_400; // 24 hours
+pub const PBKDF2_ITERATIONS: u32 = 100_000;
+
+/// Verifies a session token issued by `issue_session_token`, checks signature + 24h TTL,
+/// and returns the embedded `user_hash`.
 pub fn verify_session_token(token: &str, verifying_key: &VerifyingKey) -> Option<String> {
+    let now_s = now_ms() / 1_000;
+    verify_session_token_at(token, verifying_key, now_s)
+}
+
+pub fn verify_session_token_at(
+    token: &str,
+    verifying_key: &VerifyingKey,
+    now_s: i64,
+) -> Option<String> {
     let (payload_b64, sig_b64) = token.split_once('.')?;
     let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
@@ -199,7 +229,11 @@ pub fn verify_session_token(token: &str, verifying_key: &VerifyingKey) -> Option
     let sig = Signature::from_bytes(&sig_arr);
     verifying_key.verify(&payload_bytes, &sig).ok()?;
     let payload_str = std::str::from_utf8(&payload_bytes).ok()?;
-    let (user_hash, _ts) = payload_str.split_once(':')?;
+    let (user_hash, ts_str) = payload_str.split_once(':')?;
+    let issued_s: i64 = ts_str.parse().ok()?;
+    if now_s - issued_s > SESSION_TOKEN_TTL_SECS || issued_s - now_s > 60 {
+        return None;
+    }
     if user_hash.is_empty() {
         None
     } else {
@@ -232,13 +266,8 @@ impl LocalAccount {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(path, raw)?;
-        Ok(())
+        write_private_file(path, raw.as_bytes())
     }
 }
 
@@ -335,7 +364,7 @@ pub fn account_from_id_token(
         claims.name,
         node_pubkey_fingerprint,
     );
-    account.avatar_url = claims.picture.filter(|s| !s.trim().is_empty());
+    account.avatar_url = sanitize_avatar_url(claims.picture);
     Ok(account)
 }
 
@@ -345,7 +374,49 @@ pub fn random_salt_hex() -> String {
     hex::encode(bytes)
 }
 
-pub fn salted_secret_hash_hex(salt_hex: &str, domain: &str, secret: &str) -> String {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        let digest = h.finalize();
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut init_salt = Vec::with_capacity(salt.len() + 4);
+    init_salt.extend_from_slice(salt);
+    init_salt.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &init_salt);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (o, x) in out.iter_mut().zip(u.iter()) {
+            *o ^= *x;
+        }
+    }
+    out
+}
+
+fn legacy_salted_sha256_hex(salt_hex: &str, domain: &str, secret: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt_hex.as_bytes());
     hasher.update(b":");
@@ -355,15 +426,19 @@ pub fn salted_secret_hash_hex(salt_hex: &str, domain: &str, secret: &str) -> Str
     hex::encode(hasher.finalize())
 }
 
-pub fn verify_salted_secret_hash(
-    salt_hex: &str,
-    domain: &str,
-    secret: &str,
-    expected_hex: &str,
-) -> bool {
-    let candidate = salted_secret_hash_hex(salt_hex, domain, secret);
-    let a = candidate.as_bytes();
-    let b = expected_hex.as_bytes();
+pub fn salted_secret_hash_hex(salt_hex: &str, domain: &str, secret: &str) -> String {
+    let salt_domain = format!("{salt_hex}:{domain}");
+    let dk = pbkdf2_hmac_sha256(
+        secret.as_bytes(),
+        salt_domain.as_bytes(),
+        PBKDF2_ITERATIONS,
+    );
+    format!("pbkdf2-sha256${PBKDF2_ITERATIONS}${}", hex::encode(dk))
+}
+
+fn ct_eq_str(a_str: &str, b_str: &str) -> bool {
+    let a = a_str.as_bytes();
+    let b = b_str.as_bytes();
     if a.len() != b.len() {
         return false;
     }
@@ -372,6 +447,25 @@ pub fn verify_salted_secret_hash(
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub fn verify_salted_secret_hash(
+    salt_hex: &str,
+    domain: &str,
+    secret: &str,
+    expected_hex: &str,
+) -> bool {
+    if let Some(rest) = expected_hex.strip_prefix("pbkdf2-sha256$")
+        && let Some((iters_str, dk_hex)) = rest.split_once('$')
+        && let Ok(iters) = iters_str.parse::<u32>()
+        && (1_000..=1_000_000).contains(&iters)
+    {
+        let salt_domain = format!("{salt_hex}:{domain}");
+        let dk = pbkdf2_hmac_sha256(secret.as_bytes(), salt_domain.as_bytes(), iters);
+        return ct_eq_str(&hex::encode(dk), dk_hex);
+    }
+    let legacy = legacy_salted_sha256_hex(salt_hex, domain, secret);
+    ct_eq_str(&legacy, expected_hex)
 }
 
 /// Exchanges a Google OAuth authorization code + PKCE `code_verifier` for an `id_token`,
@@ -409,6 +503,22 @@ pub async fn exchange_code_for_account(
     }
 
     let token_res: GoogleTokenResponse = res.json().await?;
+    let claims = decode_id_token_claims(&token_res.id_token)?;
+    if let Some(ref iss) = claims.iss
+        && iss != "https://accounts.google.com" && iss != "accounts.google.com"
+    {
+        return Err(SyncError::OAuth(format!("unexpected Google issuer: {iss}")));
+    }
+    if let Some(ref aud) = claims.aud
+        && aud != &config.client_id
+    {
+        return Err(SyncError::OAuth("Google id_token audience mismatch".into()));
+    }
+    if let Some(exp) = claims.exp
+        && exp <= now_ms() / 1_000
+    {
+        return Err(SyncError::OAuth("Google id_token expired".into()));
+    }
     account_from_id_token(&token_res.id_token, node_pubkey_fingerprint)
 }
 
@@ -532,8 +642,10 @@ mod tests {
         let sk = SigningKey::from_bytes(&sk_bytes);
         let vk = sk.verifying_key();
 
-        let token = issue_session_token("hash-abc", &sk, 1_797_000_000);
+        let now_s = now_ms() / 1_000;
+        let token = issue_session_token("hash-abc", &sk, now_s);
         assert_eq!(verify_session_token(&token, &vk).as_deref(), Some("hash-abc"));
+        assert_eq!(verify_session_token_at(&token, &vk, now_s + SESSION_TOKEN_TTL_SECS + 5), None);
 
         let tampered = format!("{token}x");
         assert_eq!(verify_session_token(&tampered, &vk), None);

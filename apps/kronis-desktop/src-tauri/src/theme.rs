@@ -111,6 +111,8 @@ pub struct AppSettingsDto {
     pub oauth_client_id: Option<String>,
     #[serde(default)]
     pub oauth_client_secret: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret_configured: bool,
 }
 
 impl Default for AppSettingsDto {
@@ -130,6 +132,7 @@ impl Default for AppSettingsDto {
             watch_menu_mode: default_watch_menu_mode(),
             oauth_client_id: None,
             oauth_client_secret: None,
+            oauth_client_secret_configured: false,
         }
     }
 }
@@ -236,7 +239,7 @@ pub fn load_settings_file(data_dir: &Path) -> AppSettingsDto {
 pub fn save_settings_file(data_dir: &Path, settings: &AppSettingsDto) -> Result<(), String> {
     let path = data_dir.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())
+    kronis_sync::write_private_file(&path, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn load_mesh_config_file(data_dir: &Path) -> MeshConfigDto {
@@ -251,7 +254,7 @@ pub fn load_mesh_config_file(data_dir: &Path) -> MeshConfigDto {
 pub fn save_mesh_config_file(data_dir: &Path, config: &MeshConfigDto) -> Result<(), String> {
     let path = data_dir.join("mesh_config.json");
     let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())
+    kronis_sync::write_private_file(&path, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn pref_theme_node_id(space: &str) -> String {
@@ -436,6 +439,7 @@ pub async fn save_theme(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    crate::security::require_unlocked(&state).await?;
     if !VALID_THEMES.contains(&theme_id.as_str()) {
         return Err(format!("unsupported theme: {theme_id}"));
     }
@@ -454,7 +458,7 @@ pub async fn save_theme(
     }
     let _ = app.emit("kronis-updated", ts_ms);
     if state.daemon_managed {
-        nudge_daemon("/reload").await;
+        nudge_daemon(&state.data_dir, "/reload").await;
     } else {
         state.live.wake_notify.notify_one();
     }

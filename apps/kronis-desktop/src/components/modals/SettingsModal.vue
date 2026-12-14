@@ -31,9 +31,9 @@
           <label for="cfg-weight">Body Weight (kg, for kcal estimation)</label>
           <input id="cfg-weight" type="number" min="30" max="250" step="0.5" v-model.number="form.body_weight_kg" />
         </div>
-        <div class="form-group" style="flex-direction: row; align-items: center; gap: 0.5rem">
-          <input id="cfg-gps" type="checkbox" v-model="form.gps_tracking_enabled" style="width: auto" />
-          <label for="cfg-gps" style="margin: 0">Enable Smart Workout GPS (Phone first · Watch fallback · skipped in Static Zones)</label>
+        <div class="form-group checkbox-row">
+          <input id="cfg-gps" type="checkbox" v-model="form.gps_tracking_enabled" />
+          <label for="cfg-gps">Enable Smart Workout GPS (Phone first · Watch fallback · skipped in Static Zones)</label>
         </div>
         <div class="divider"></div>
         <div class="form-group">
@@ -108,6 +108,27 @@
           {{ lockState.biometrics_label }}
         </p>
 
+        <div
+          v-if="lockState.mode === 'password' || lockState.mode === 'pattern'"
+          class="lock-config-box"
+        >
+          <p class="import-hint" style="margin: 0">
+            Verify current {{ lockState.mode }} before modifying app lock:
+          </p>
+          <input
+            v-if="lockState.mode === 'password'"
+            type="password"
+            v-model="currentLockSecret"
+            placeholder="Current device password"
+            autocomplete="current-password"
+          />
+          <pattern-pad
+            v-else
+            hint="Draw current unlock pattern"
+            @update="currentLockSecret = $event"
+          />
+        </div>
+
         <div v-if="selectedLockMode === 'none'" class="lock-config-box">
           <p class="import-hint" style="margin: 0">
             App opens immediately without asking for credentials on this device.
@@ -127,7 +148,7 @@
           <input
             type="password"
             v-model="newLockPassword"
-            placeholder="New password (min 4 chars)"
+            placeholder="New password (min 6 chars)"
             autocomplete="new-password"
           />
           <input
@@ -139,7 +160,7 @@
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="lockSaving || newLockPassword.length < 4"
+            :disabled="lockSaving || newLockPassword.length < 6"
             @click="savePasswordLock"
           >
             {{ lockSaving ? 'Saving...' : 'Enable Password Lock' }}
@@ -263,8 +284,12 @@ export default defineComponent({
         biometrics_available: false,
         biometrics_label: 'Checking device biometrics...',
         updated_at_ms: 0,
+        retry_after_sec: 0,
+        display_name: 'Dr-42',
+        avatar_url: null,
       } as DeviceLockStateDto,
       selectedLockMode: 'none' as DeviceLockMode,
+      currentLockSecret: '',
       newLockPassword: '',
       confirmLockPassword: '',
       newLockPattern: '',
@@ -321,8 +346,8 @@ export default defineComponent({
       this.lockError = '';
     },
     async savePasswordLock() {
-      if (this.newLockPassword.length < 4) {
-        this.lockError = 'Password must be at least 4 characters';
+      if (this.newLockPassword.length < 6) {
+        this.lockError = 'Password must be at least 6 characters';
         return;
       }
       if (this.newLockPassword !== this.confirmLockPassword) {
@@ -339,10 +364,11 @@ export default defineComponent({
         const next = await invoke<DeviceLockStateDto>('configure_device_lock', {
           mode,
           secret,
-          currentSecret: null,
+          currentSecret: this.currentLockSecret || null,
         });
         this.lockState = next;
         this.selectedLockMode = next.mode;
+        this.currentLockSecret = '';
         this.newLockPassword = '';
         this.confirmLockPassword = '';
         this.lockNotice =
@@ -430,11 +456,41 @@ export default defineComponent({
 
 .import-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
 }
 
 .import-row input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.checkbox-row {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.55rem;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: auto;
+  margin-top: 0.15rem;
+  flex-shrink: 0;
+}
+
+.checkbox-row label {
+  margin: 0;
   flex: 1;
+  min-width: 0;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.form-group,
+.legacy-details {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .import-result {

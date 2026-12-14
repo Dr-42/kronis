@@ -300,11 +300,17 @@ body {
 
 .input,
 input[type="text"],
+input[type="password"],
+input[type="email"],
 input[type="datetime-local"],
 input[type="date"],
 input[type="time"],
 input[type="number"],
 select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 0.55rem 0.75rem;
   background: var(--surface-2);
   border: 1px solid var(--border-2);
@@ -429,11 +435,13 @@ select option {
   background: var(--surface);
   border: 1px solid var(--border-2);
   border-radius: 10px;
-  padding: 1.5rem;
-  width: 100%;
-  max-width: 440px;
-  max-height: 90vh;
+  padding: 1.25rem;
+  width: min(480px, calc(100vw - 1.5rem));
+  max-width: 100%;
+  max-height: 90dvh;
   overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
 }
 

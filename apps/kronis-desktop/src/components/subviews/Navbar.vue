@@ -8,16 +8,6 @@
     </div>
 
     <div class="topbar-right">
-      <button
-        type="button"
-        class="btn btn-sm"
-        @click="$emit('openThemeSelector')"
-        title="Switch Theme"
-      >
-        <palette-icon :size="15" />
-        <span class="btn-label">{{ activeTheme }}</span>
-      </button>
-
       <div ref="menuContainer" class="account-menu-anchor">
         <button
           type="button"

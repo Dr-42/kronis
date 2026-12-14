@@ -42,8 +42,44 @@ class KronisWidgetProvider : AppWidgetProvider() {
         const val EXTRA_INFERENCE_ID = "kronis_id"
         const val EXTRA_ACCEPT = "kronis_accept"
         const val EXTRA_ACTION = "kronis_action"
+        const val EXTRA_INTERNAL_SECRET = "kronis_internal_secret"
 
         private val executor = Executors.newSingleThreadExecutor()
+
+        @Volatile
+        private var cachedAppContext: Context? = null
+
+        fun initContext(context: Context) {
+            cachedAppContext = context.applicationContext
+        }
+
+        fun getOrCreateInternalAuthSecret(context: Context): String {
+            val prefs = context.applicationContext.getSharedPreferences("kronis_internal_auth", Context.MODE_PRIVATE)
+            val existing = prefs.getString("intent_secret", null)
+            if (!existing.isNullOrEmpty() && existing.length >= 32) {
+                return existing
+            }
+            val bytes = ByteArray(24)
+            java.security.SecureRandom().nextBytes(bytes)
+            val generated = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString("intent_secret", generated).apply()
+            return generated
+        }
+
+        private fun readLocalIpcToken(context: Context?): String? {
+            val ctx = context ?: cachedAppContext ?: return null
+            val appCtx = ctx.applicationContext
+            val candidates = listOf(
+                File(appCtx.applicationInfo.dataDir, "local_ipc.token"),
+                File(appCtx.filesDir, "local_ipc.token")
+            ).filter { it.exists() && it.length() >= 32 }
+            val newest = candidates.maxByOrNull { it.lastModified() } ?: return null
+            return try {
+                newest.readText().trim().takeIf { it.length >= 32 }
+            } catch (_: Throwable) {
+                null
+            }
+        }
 
         private val DEFAULT_CHIPS = listOf(
             QuickChip("coding", "Coding", "#22C55E"),
@@ -54,6 +90,7 @@ class KronisWidgetProvider : AppWidgetProvider() {
 
         fun refreshAllWidgets(context: Context) {
             val appContext = context.applicationContext
+            initContext(appContext)
             val manager = AppWidgetManager.getInstance(appContext)
             val ids = manager.getAppWidgetIds(ComponentName(appContext, KronisWidgetProvider::class.java))
             if (ids.isEmpty()) return
@@ -69,11 +106,15 @@ class KronisWidgetProvider : AppWidgetProvider() {
         fun httpCall(method: String, pathAndQuery: String): String? {
             var conn: HttpURLConnection? = null
             return try {
+                val token = readLocalIpcToken(cachedAppContext)
                 conn = (URL(API_BASE + pathAndQuery).openConnection() as HttpURLConnection).apply {
                     requestMethod = method
                     connectTimeout = 900
                     readTimeout = 1500
                     doInput = true
+                    if (!token.isNullOrEmpty()) {
+                        setRequestProperty("Authorization", "Bearer $token")
+                    }
                 }
                 val code = conn.responseCode
                 if (code in 200..299) {
@@ -250,19 +291,11 @@ class KronisWidgetProvider : AppWidgetProvider() {
             if (dbFile != null) {
                 var db: SQLiteDatabase? = null
                 try {
-                    db = try {
-                        SQLiteDatabase.openDatabase(
-                            dbFile.absolutePath,
-                            null,
-                            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-                        )
-                    } catch (_: Throwable) {
-                        SQLiteDatabase.openDatabase(
-                            dbFile.absolutePath,
-                            null,
-                            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-                        )
-                    }
+                    db = SQLiteDatabase.openDatabase(
+                        dbFile.absolutePath,
+                        null,
+                        SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                    )
                     db.rawQuery(
                         "SELECT payload FROM nodes WHERE kind='TimeBlock' AND space='private' AND deleted=0 AND json_extract(payload, '$.end_ms') IS NULL ORDER BY CAST(json_extract(payload, '$.start_ms') AS INTEGER) DESC LIMIT 1",
                         null
@@ -835,6 +868,7 @@ class KronisWidgetProvider : AppWidgetProvider() {
 
         val pending = goAsync()
         val appContext = context.applicationContext
+        initContext(appContext)
         executor.execute {
             try {
                 var parsedFromMutation: WidgetState? = null
@@ -854,6 +888,7 @@ class KronisWidgetProvider : AppWidgetProvider() {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                                     putExtra(EXTRA_ACTION, "switch")
                                     putExtra(EXTRA_LABEL, label)
+                                    putExtra(EXTRA_INTERNAL_SECRET, getOrCreateInternalAuthSecret(appContext))
                                 }
                                 appContext.startActivity(launch)
                             }
@@ -875,6 +910,7 @@ class KronisWidgetProvider : AppWidgetProvider() {
                                     putExtra(EXTRA_ACTION, "resolve")
                                     putExtra(EXTRA_INFERENCE_ID, id)
                                     putExtra(EXTRA_ACCEPT, accept)
+                                    putExtra(EXTRA_INTERNAL_SECRET, getOrCreateInternalAuthSecret(appContext))
                                 }
                                 appContext.startActivity(launch)
                             }

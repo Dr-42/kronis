@@ -181,7 +181,11 @@ async fn apply_registry_identity(
             .timeout(Duration::from_secs(3))
             .build()
         {
-            let _ = client.post("http://127.0.0.1:11214/reload").send().await;
+            let mut req = client.post("http://127.0.0.1:11214/reload");
+            if let Some(tok) = crate::security::read_ipc_token(&rt.data_dir) {
+                req = req.bearer_auth(tok);
+            }
+            let _ = req.send().await;
         }
     } else {
         rt.live.refresh_space_authorization().await;
@@ -315,16 +319,37 @@ async fn finish_oauth_exchange(
     Ok(account)
 }
 
-async fn write_oauth_html(stream: &mut tokio::net::TcpStream, status: &str, title: &str, detail: &str) {
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn write_oauth_html(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    title: &str,
+    detail_safe: &str,
+) {
+    let safe_title = html_escape(title);
     let body = format!(
-        "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title>\
+        "<!doctype html><html><head><meta charset='utf-8'><title>{safe_title}</title>\
          <style>body{{background:#0a0a0c;color:#e2e2ea;font-family:monospace;display:grid;place-items:center;height:100vh;margin:0;}}\
          .card{{background:#111114;border:1px solid #2e2e38;border-radius:10px;padding:24px 28px;max-width:440px;}}\
          h1{{font-size:18px;margin:0 0 8px;color:#a49fff;}}p{{font-size:13px;color:#9a9ab0;line-height:1.5;}}</style>\
-         </head><body><div class='card'><h1>{title}</h1><p>{detail}</p></div></body></html>"
+         </head><body><div class='card'><h1>{safe_title}</h1><p>{detail_safe}</p></div></body></html>"
     );
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -335,6 +360,7 @@ async fn write_oauth_html(stream: &mut tokio::net::TcpStream, status: &str, titl
 
 #[tauri::command]
 pub async fn get_auth_state(state: State<'_, AppState>) -> Result<AuthStateDto, String> {
+    crate::security::require_unlocked(&state).await?;
     let owner = state.owner.lock().await.clone();
     let space = state.space.lock().await.clone();
     let pending = state.pending_oauth.lock().await.clone();
@@ -349,6 +375,7 @@ pub async fn start_google_oauth(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<StartOAuthResultDto, String> {
+    crate::security::require_unlocked(&state).await?;
     let (resolved_id, resolved_secret) =
         resolve_oauth_credentials(&state.data_dir, client_id, client_secret)?;
 
@@ -400,74 +427,94 @@ pub async fn start_google_oauth(
     let app_clone = app.clone();
 
     tokio::spawn(async move {
-        let accepted = tokio::time::timeout(Duration::from_secs(180), listener.accept()).await;
-        let Ok(Ok((mut stream, _peer))) = accepted else {
-            return;
-        };
-        let mut reader = BufReader::new(&mut stream);
-        let mut req_line = String::new();
-        if reader.read_line(&mut req_line).await.is_err() {
-            return;
-        }
-        let target = req_line.split_whitespace().nth(1).unwrap_or("");
-        let params = parse_oauth_query_params(target);
-
-        if let Some(err) = params.get("error") {
-            write_oauth_html(
-                &mut stream,
-                "400 Bad Request",
-                "Google Sign-In Cancelled",
-                &format!("OAuth error: {err}"),
-            )
-            .await;
-            return;
-        }
-
-        let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
-            write_oauth_html(
-                &mut stream,
-                "400 Bad Request",
-                "Missing Authorization Code",
-                "Callback did not receive a Google OAuth code parameter.",
-            )
-            .await;
-            return;
-        };
-        let state_param = params.get("state").map(String::as_str).unwrap_or("");
-        if state_param != session.state {
-            write_oauth_html(
-                &mut stream,
-                "400 Bad Request",
-                "OAuth State Mismatch",
-                "CSRF state check failed. Retry signing in from Kronis.",
-            )
-            .await;
-            return;
-        }
-
-        match finish_oauth_exchange(&rt, &session, code, Some(&app_clone)).await {
-            Ok(acc) => {
-                *pending_slot.lock().await = None;
-                let who = acc
-                    .email
-                    .or(acc.display_name)
-                    .unwrap_or_else(|| acc.space_id.clone());
-                write_oauth_html(
-                    &mut stream,
-                    "200 OK",
-                    "Signed In to Kronis",
-                    &format!("Authenticated as <strong>{who}</strong> ({}). You can close this browser tab.", acc.space_id),
-                )
-                .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            let active_still_matches = pending_slot
+                .lock()
+                .await
+                .as_ref()
+                .map(|p| p.state == session.state)
+                .unwrap_or(false);
+            if !active_still_matches {
+                return;
             }
-            Err(err) => {
+            let accepted = tokio::time::timeout_at(deadline, listener.accept()).await;
+            let Ok(Ok((mut stream, _peer))) = accepted else {
+                return;
+            };
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.is_err() {
+                continue;
+            }
+            let target = req_line.split_whitespace().nth(1).unwrap_or("");
+            if target.starts_with("/favicon") {
+                write_oauth_html(&mut stream, "404 Not Found", "Not Found", "Not found.").await;
+                continue;
+            }
+            let params = parse_oauth_query_params(target);
+
+            if let Some(err) = params.get("error") {
                 write_oauth_html(
                     &mut stream,
-                    "502 Bad Gateway",
-                    "Token Exchange Failed",
-                    &format!("Could not verify Google OAuth code: {err}"),
+                    "400 Bad Request",
+                    "Google Sign-In Cancelled",
+                    &format!("OAuth error: {}", html_escape(err)),
                 )
                 .await;
+                return;
+            }
+
+            let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+                write_oauth_html(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Missing Authorization Code",
+                    "Callback did not receive a Google OAuth code parameter.",
+                )
+                .await;
+                continue;
+            };
+            let state_param = params.get("state").map(String::as_str).unwrap_or("");
+            if state_param != session.state {
+                write_oauth_html(
+                    &mut stream,
+                    "400 Bad Request",
+                    "OAuth State Mismatch",
+                    "CSRF state check failed. Retry signing in from Kronis.",
+                )
+                .await;
+                return;
+            }
+
+            match finish_oauth_exchange(&rt, &session, code, Some(&app_clone)).await {
+                Ok(acc) => {
+                    *pending_slot.lock().await = None;
+                    let who = html_escape(
+                        &acc.email
+                            .or(acc.display_name)
+                            .unwrap_or_else(|| acc.space_id.clone()),
+                    );
+                    let safe_space = html_escape(&acc.space_id);
+                    write_oauth_html(
+                        &mut stream,
+                        "200 OK",
+                        "Signed In to Kronis",
+                        &format!("Authenticated as <strong>{who}</strong> ({safe_space}). You can close this browser tab."),
+                    )
+                    .await;
+                    return;
+                }
+                Err(err) => {
+                    write_oauth_html(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        "Token Exchange Failed",
+                        &format!("Could not verify Google OAuth code: {}", html_escape(&err)),
+                    )
+                    .await;
+                    return;
+                }
             }
         }
     });
@@ -486,9 +533,10 @@ pub async fn complete_google_oauth_manual(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AuthStateDto, String> {
+    crate::security::require_unlocked(&state).await?;
     let trimmed = callback_input.trim();
     if trimmed.is_empty() {
-        return Err("callback URL or authorization code cannot be empty".to_string());
+        return Err("callback URL cannot be empty".to_string());
     }
     let session = state
         .pending_oauth
@@ -496,22 +544,25 @@ pub async fn complete_google_oauth_manual(
         .await
         .clone()
         .ok_or_else(|| "no pending Google OAuth login; click Sign in with Google first".to_string())?;
+    if now_ms() - session.started_at_ms > 180_000 {
+        *state.pending_oauth.lock().await = None;
+        return Err("Pending Google OAuth session expired. Start sign-in again.".to_string());
+    }
 
-    let code = if trimmed.contains('?') || trimmed.contains("code=") {
-        let params = parse_oauth_query_params(trimmed);
-        if let Some(st) = params.get("state")
-            && st != &session.state
-        {
-            return Err("OAuth CSRF state mismatch in pasted callback URL".to_string());
-        }
-        params
-            .get("code")
-            .cloned()
-            .filter(|c| !c.is_empty())
-            .ok_or_else(|| "no 'code=' parameter found in callback URL".to_string())?
-    } else {
-        trimmed.to_string()
-    };
+    let params = parse_oauth_query_params(trimmed);
+    let st = params
+        .get("state")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Paste the complete redirect URL including state= for CSRF verification".to_string())?;
+    if st != session.state {
+        return Err("OAuth CSRF state mismatch in pasted callback URL".to_string());
+    }
+    let code = params
+        .get("code")
+        .cloned()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| "no 'code=' parameter found in callback URL".to_string())?;
 
     let rt = OAuthRuntimeHandles::from_state(&state);
     finish_oauth_exchange(&rt, &session, &code, Some(&app)).await?;
@@ -529,6 +580,7 @@ pub async fn create_offline_user(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AuthStateDto, String> {
+    crate::security::require_unlocked(&state).await?;
     let clean_name = display_name.trim();
     if clean_name.is_empty() {
         return Err("display_name cannot be empty".to_string());
@@ -569,6 +621,7 @@ pub async fn switch_user_account(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AuthStateDto, String> {
+    crate::security::require_unlocked(&state).await?;
     let mut reg = load_registry(&state.data_dir)?;
     let target = user_hash.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if !reg.switch_active(target) {
@@ -590,6 +643,7 @@ pub async fn remove_user_account(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AuthStateDto, String> {
+    crate::security::require_unlocked(&state).await?;
     let mut reg = load_registry(&state.data_dir)?;
     if !reg.remove_account(user_hash.trim()) {
         return Err("account not found".to_string());

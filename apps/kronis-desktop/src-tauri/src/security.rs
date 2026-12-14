@@ -2,19 +2,59 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use kronis_core::types::now_ms;
-use kronis_sync::{random_salt_hex, salted_secret_hash_hex, verify_salted_secret_hash};
+use kronis_sync::{
+    random_salt_hex, salted_secret_hash_hex, sanitize_avatar_url, verify_salted_secret_hash,
+    write_private_file, AccountRegistry,
+};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::commands::AppState;
+use crate::{commands::AppState, theme::load_settings_file};
 
 pub const LOCK_MODE_NONE: &str = "none";
 pub const LOCK_MODE_PASSWORD: &str = "password";
 pub const LOCK_MODE_PATTERN: &str = "pattern";
 pub const LOCK_MODE_BIOMETRICS: &str = "biometrics";
+
+const MIN_PASSWORD_LEN: usize = 6;
+const MAX_ATTEMPTS_BEFORE_BACKOFF: u32 = 5;
+
+#[derive(Debug, Clone, Default)]
+struct AndroidBiometricChallengeSlot {
+    pending_nonce: Option<(String, i64)>,
+    verified_nonce: Option<String>,
+}
+
+static ANDROID_BIOMETRIC_SLOT: OnceLock<std::sync::Mutex<AndroidBiometricChallengeSlot>> =
+    OnceLock::new();
+
+fn bio_slot() -> &'static std::sync::Mutex<AndroidBiometricChallengeSlot> {
+    ANDROID_BIOMETRIC_SLOT.get_or_init(|| std::sync::Mutex::new(AndroidBiometricChallengeSlot::default()))
+}
+
+#[cfg(target_os = "android")]
+pub fn verify_and_record_native_biometric_nonce(nonce: &str) -> bool {
+    let clean = nonce.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let Ok(mut guard) = bio_slot().lock() else {
+        return false;
+    };
+    let now = now_ms();
+    if let Some((expected, expires_at)) = guard.pending_nonce.take()
+        && expected == clean
+        && now <= expires_at
+    {
+        guard.verified_nonce = Some(expected);
+        return true;
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceLockFile {
@@ -26,6 +66,10 @@ pub struct DeviceLockFile {
     pub secret_hash_hex: String,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub failed_attempts: u32,
+    #[serde(default)]
+    pub locked_until_ms: i64,
 }
 
 fn default_none_mode() -> String {
@@ -39,6 +83,8 @@ impl Default for DeviceLockFile {
             salt_hex: String::new(),
             secret_hash_hex: String::new(),
             updated_at_ms: 0,
+            failed_attempts: 0,
+            locked_until_ms: 0,
         }
     }
 }
@@ -50,6 +96,9 @@ pub struct DeviceLockStateDto {
     pub biometrics_available: bool,
     pub biometrics_label: String,
     pub updated_at_ms: i64,
+    pub retry_after_sec: u64,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
 }
 
 pub fn device_lock_path(data_dir: &Path) -> PathBuf {
@@ -72,14 +121,43 @@ pub fn load_device_lock_file(data_dir: &Path) -> DeviceLockFile {
 }
 
 pub fn save_device_lock_file(data_dir: &Path, cfg: &DeviceLockFile) -> Result<(), String> {
-    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let path = device_lock_path(data_dir);
     let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, raw).map_err(|e| e.to_string())
+    write_private_file(&path, raw.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn load_or_create_ipc_token(data_dir: &Path) -> Result<String, String> {
+    let path = data_dir.join("local_ipc.token");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let token = format!("{}{}", random_salt_hex(), random_salt_hex());
+    write_private_file(&path, token.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+pub fn read_ipc_token(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join("local_ipc.token"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
 }
 
 pub fn initial_unlocked_state(data_dir: &Path) -> bool {
     load_device_lock_file(data_dir).mode == LOCK_MODE_NONE
+}
+
+pub async fn require_unlocked(state: &AppState) -> Result<(), String> {
+    if load_device_lock_file(&state.data_dir).mode == LOCK_MODE_NONE {
+        return Ok(());
+    }
+    if *state.device_unlocked.lock().await {
+        return Ok(());
+    }
+    Err("Device is locked. Unlock Kronis first.".to_string())
 }
 
 pub fn normalize_lock_mode(raw: &str) -> &'static str {
@@ -168,11 +246,15 @@ pub fn build_device_lock_file(
             salt_hex: String::new(),
             secret_hash_hex: String::new(),
             updated_at_ms: now,
+            failed_attempts: 0,
+            locked_until_ms: 0,
         }),
         LOCK_MODE_PASSWORD => {
             let pw = secret.unwrap_or_default();
-            if pw.chars().count() < 4 {
-                return Err("Password must be at least 4 characters".to_string());
+            if pw.chars().count() < MIN_PASSWORD_LEN {
+                return Err(format!(
+                    "Password must be at least {MIN_PASSWORD_LEN} characters"
+                ));
             }
             let salt = random_salt_hex();
             let hash = salted_secret_hash_hex(&salt, LOCK_MODE_PASSWORD, pw);
@@ -181,6 +263,8 @@ pub fn build_device_lock_file(
                 salt_hex: salt,
                 secret_hash_hex: hash,
                 updated_at_ms: now,
+                failed_attempts: 0,
+                locked_until_ms: 0,
             })
         }
         LOCK_MODE_PATTERN => {
@@ -192,6 +276,8 @@ pub fn build_device_lock_file(
                 salt_hex: salt,
                 secret_hash_hex: hash,
                 updated_at_ms: now,
+                failed_attempts: 0,
+                locked_until_ms: 0,
             })
         }
         LOCK_MODE_BIOMETRICS => {
@@ -203,6 +289,8 @@ pub fn build_device_lock_file(
                 salt_hex: String::new(),
                 secret_hash_hex: String::new(),
                 updated_at_ms: now,
+                failed_attempts: 0,
+                locked_until_ms: 0,
             })
         }
         _ => unreachable!(),
@@ -262,15 +350,53 @@ async fn verify_os_biometrics_blocking() -> Result<bool, String> {
     Err("Use native Android BiometricPrompt on this device".to_string())
 }
 
-fn dto_from(cfg: &DeviceLockFile, unlocked: bool) -> DeviceLockStateDto {
+fn minimal_lock_banner_identity(data_dir: &Path) -> (String, Option<String>) {
+    let settings = load_settings_file(data_dir);
+    let reg = AccountRegistry::load(&data_dir.join("accounts.json")).unwrap_or_default();
+    if let Some(active) = reg.active_account() {
+        let name = active
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.display_name.clone());
+        return (name, sanitize_avatar_url(active.avatar_url.clone()));
+    }
+    (settings.display_name, None)
+}
+
+fn dto_from(data_dir: &Path, cfg: &DeviceLockFile, unlocked: bool) -> DeviceLockStateDto {
     let (biometrics_available, biometrics_label) = detect_biometrics_support();
+    let now = now_ms();
+    let retry_after_sec = if cfg.locked_until_ms > now {
+        ((cfg.locked_until_ms - now) as u64).div_ceil(1_000)
+    } else {
+        0
+    };
+    let (display_name, avatar_url) = minimal_lock_banner_identity(data_dir);
     DeviceLockStateDto {
         mode: cfg.mode.clone(),
         locked: cfg.mode != LOCK_MODE_NONE && !unlocked,
         biometrics_available,
         biometrics_label,
         updated_at_ms: cfg.updated_at_ms,
+        retry_after_sec,
+        display_name,
+        avatar_url,
     }
+}
+
+fn record_failed_attempt(data_dir: &Path, cfg: &mut DeviceLockFile) -> Result<u64, String> {
+    let now = now_ms();
+    cfg.failed_attempts = cfg.failed_attempts.saturating_add(1);
+    if cfg.failed_attempts >= MAX_ATTEMPTS_BEFORE_BACKOFF {
+        let exp = (cfg.failed_attempts - MAX_ATTEMPTS_BEFORE_BACKOFF).min(5);
+        let backoff_ms = (30_000i64 * (1i64 << exp)).min(15 * 60_000);
+        cfg.locked_until_ms = now + backoff_ms;
+        save_device_lock_file(data_dir, cfg)?;
+        return Ok((backoff_ms as u64).div_ceil(1_000));
+    }
+    save_device_lock_file(data_dir, cfg)?;
+    Ok(0)
 }
 
 #[tauri::command]
@@ -279,7 +405,7 @@ pub async fn get_device_lock_state(
 ) -> Result<DeviceLockStateDto, String> {
     let cfg = load_device_lock_file(&state.data_dir);
     let unlocked = *state.device_unlocked.lock().await;
-    Ok(dto_from(&cfg, unlocked))
+    Ok(dto_from(&state.data_dir, &cfg, unlocked))
 }
 
 #[tauri::command]
@@ -289,14 +415,31 @@ pub async fn configure_device_lock(
     current_secret: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DeviceLockStateDto, String> {
-    let existing = load_device_lock_file(&state.data_dir);
+    let mut existing = load_device_lock_file(&state.data_dir);
     let is_unlocked = *state.device_unlocked.lock().await;
 
-    // If lock is active and session is still locked, require verification first.
-    if existing.mode != LOCK_MODE_NONE && !is_unlocked {
-        let supplied = current_secret.unwrap_or_default();
-        if !verify_lock_secret(&existing, &supplied)? {
+    if existing.mode != LOCK_MODE_NONE {
+        if !is_unlocked {
             return Err("Unlock this device before changing app lock settings".to_string());
+        }
+        if existing.mode == LOCK_MODE_PASSWORD || existing.mode == LOCK_MODE_PATTERN {
+            let now = now_ms();
+            if existing.locked_until_ms > now {
+                let wait = ((existing.locked_until_ms - now) as u64).div_ceil(1_000);
+                return Err(format!("Too many failed attempts. Wait {wait}s."));
+            }
+            let supplied = current_secret.unwrap_or_default();
+            if supplied.is_empty() {
+                return Err("Enter your current password or pattern to change lock settings".to_string());
+            }
+            if !verify_lock_secret(&existing, &supplied)? {
+                let retry = record_failed_attempt(&state.data_dir, &mut existing)?;
+                return if retry > 0 {
+                    Err(format!("Incorrect current lock secret. Locked for {retry}s."))
+                } else {
+                    Err("Incorrect current password or pattern".to_string())
+                };
+            }
         }
     }
 
@@ -305,7 +448,7 @@ pub async fn configure_device_lock(
     save_device_lock_file(&state.data_dir, &next_cfg)?;
 
     *state.device_unlocked.lock().await = true;
-    Ok(dto_from(&next_cfg, true))
+    Ok(dto_from(&state.data_dir, &next_cfg, true))
 }
 
 #[tauri::command]
@@ -313,7 +456,13 @@ pub async fn verify_device_unlock(
     secret: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DeviceLockStateDto, String> {
-    let cfg = load_device_lock_file(&state.data_dir);
+    let mut cfg = load_device_lock_file(&state.data_dir);
+    let now = now_ms();
+    if cfg.locked_until_ms > now {
+        let wait = ((cfg.locked_until_ms - now) as u64).div_ceil(1_000);
+        return Err(format!("Too many failed attempts. Try again in {wait}s."));
+    }
+
     let ok = match cfg.mode.as_str() {
         LOCK_MODE_NONE => true,
         LOCK_MODE_PASSWORD | LOCK_MODE_PATTERN => {
@@ -323,14 +472,46 @@ pub async fn verify_device_unlock(
         _ => true,
     };
     if !ok {
-        return Err("Incorrect credentials. Try again.".to_string());
+        let retry = record_failed_attempt(&state.data_dir, &mut cfg)?;
+        return if retry > 0 {
+            Err(format!("Too many failed attempts. Try again in {retry}s."))
+        } else {
+            Err("Incorrect credentials. Try again.".to_string())
+        };
+    }
+
+    if cfg.failed_attempts > 0 || cfg.locked_until_ms > 0 {
+        cfg.failed_attempts = 0;
+        cfg.locked_until_ms = 0;
+        let _ = save_device_lock_file(&state.data_dir, &cfg);
     }
     *state.device_unlocked.lock().await = true;
-    Ok(dto_from(&cfg, true))
+    Ok(dto_from(&state.data_dir, &cfg, true))
+}
+
+#[tauri::command]
+pub async fn begin_android_biometric_challenge(
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if !cfg!(target_os = "android") {
+        return Err("Android biometric challenge is only supported on Android".to_string());
+    }
+    let cfg = load_device_lock_file(&state.data_dir);
+    if cfg.mode != LOCK_MODE_BIOMETRICS {
+        return Err("Device lock mode is not set to biometrics".to_string());
+    }
+    let nonce = format!("{}{}", random_salt_hex(), random_salt_hex());
+    let mut guard = bio_slot()
+        .lock()
+        .map_err(|_| "biometric challenge lock poisoned".to_string())?;
+    guard.pending_nonce = Some((nonce.clone(), now_ms() + 120_000));
+    guard.verified_nonce = None;
+    Ok(nonce)
 }
 
 #[tauri::command]
 pub async fn complete_android_biometric_unlock(
+    nonce: String,
     state: State<'_, AppState>,
 ) -> Result<DeviceLockStateDto, String> {
     if !cfg!(target_os = "android") {
@@ -340,8 +521,22 @@ pub async fn complete_android_biometric_unlock(
     if cfg.mode != LOCK_MODE_BIOMETRICS {
         return Err("Device lock mode is not set to biometrics".to_string());
     }
+    let verified = {
+        let mut guard = bio_slot()
+            .lock()
+            .map_err(|_| "biometric challenge lock poisoned".to_string())?;
+        let matches = guard.verified_nonce.as_deref() == Some(nonce.trim());
+        if matches {
+            guard.verified_nonce = None;
+            guard.pending_nonce = None;
+        }
+        matches
+    };
+    if !verified {
+        return Err("Biometric verification proof missing or expired".to_string());
+    }
     *state.device_unlocked.lock().await = true;
-    Ok(dto_from(&cfg, true))
+    Ok(dto_from(&state.data_dir, &cfg, true))
 }
 
 #[tauri::command]
@@ -351,7 +546,7 @@ pub async fn lock_app_now(state: State<'_, AppState>) -> Result<DeviceLockStateD
         *state.device_unlocked.lock().await = false;
     }
     let unlocked = *state.device_unlocked.lock().await;
-    Ok(dto_from(&cfg, unlocked))
+    Ok(dto_from(&state.data_dir, &cfg, unlocked))
 }
 
 #[cfg(test)]
@@ -360,14 +555,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn password_lock_salted_hash_verifies_and_rejects_wrong_input() {
-        let cfg = build_device_lock_file("password", Some("hunter2"), false)
+    fn password_lock_pbkdf2_hash_verifies_and_rejects_wrong_input() {
+        let cfg = build_device_lock_file("password", Some("hunter29"), false)
             .expect("build password lock");
         assert_eq!(cfg.mode, LOCK_MODE_PASSWORD);
-        assert!(!cfg.salt_hex.is_empty());
-        assert!(!cfg.secret_hash_hex.is_empty());
-        assert!(verify_lock_secret(&cfg, "hunter2").expect("verify ok"));
+        assert!(cfg.secret_hash_hex.starts_with("pbkdf2-sha256$100000$"));
+        assert!(verify_lock_secret(&cfg, "hunter29").expect("verify ok"));
         assert!(!verify_lock_secret(&cfg, "wrongpw").expect("verify bad"));
+        assert!(build_device_lock_file("password", Some("1234"), false).is_err());
     }
 
     #[test]
@@ -389,6 +584,23 @@ mod tests {
         assert!(verify_lock_secret(&cfg, "0-1-4-7-8").expect("pattern ok"));
         assert!(verify_lock_secret(&cfg, "01478").expect("compact pattern ok"));
         assert!(!verify_lock_secret(&cfg, "0-1-4-7-6").expect("wrong pattern"));
+    }
+
+    #[test]
+    fn backoff_lockout_triggers_after_five_failures() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("kronis_backoff_test_{nanos}"));
+        let mut cfg = build_device_lock_file("password", Some("secret99"), false).unwrap();
+        for _ in 0..4 {
+            assert_eq!(record_failed_attempt(&dir, &mut cfg).unwrap(), 0);
+        }
+        let wait = record_failed_attempt(&dir, &mut cfg).unwrap();
+        assert!(wait >= 30);
+        assert!(cfg.locked_until_ms > now_ms());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

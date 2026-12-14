@@ -1,116 +1,118 @@
 <template>
   <div class="shell">
-    <div v-if="asideOpen" class="mobile-overlay" @click="asideOpen = false"></div>
+    <template v-if="appUnlocked">
+      <div v-if="asideOpen" class="mobile-overlay" @click="asideOpen = false"></div>
 
-    <aside-menu
-      :isOpen="asideOpen"
-      :crsqliteLoaded="crsqliteLoaded"
-      :owner="owner"
-      :space="space"
-      :displayName="authState?.active_display_name || owner"
-      @closeAside="asideOpen = false"
-    />
-
-    <div class="workspace">
-      <navbar
-        :activeTheme="activeTheme"
+      <aside-menu
+        :isOpen="asideOpen"
+        :crsqliteLoaded="crsqliteLoaded"
+        :owner="owner"
+        :space="space"
         :displayName="authState?.active_display_name || owner"
-        :email="authState?.active_email || null"
-        :avatarUrl="authState?.active_avatar_url || null"
-        :loggedIn="Boolean(authState?.logged_in)"
-        :lockMode="lockState?.mode || 'none'"
-        @toggleAside="asideOpen = !asideOpen"
-        @openThemeSelector="currentModal = 'theme'"
-        @openSettings="openSettingsModal('general')"
-        @openSecuritySettings="openSettingsModal('security')"
-        @openAccountModal="currentModal = 'account'"
-        @openMesh="$router.push('/mesh')"
-        @signOut="signOutAccount"
-        @lockNow="lockAppNow"
+        @closeAside="asideOpen = false"
       />
 
-      <error-display v-if="globalError" :errorText="globalError" @dismiss="globalError = ''" />
+      <div class="workspace">
+        <navbar
+          :activeTheme="activeTheme"
+          :displayName="authState?.active_display_name || owner"
+          :email="authState?.active_email || null"
+          :avatarUrl="authState?.active_avatar_url || null"
+          :loggedIn="Boolean(authState?.logged_in)"
+          :lockMode="lockState?.mode || 'none'"
+          @toggleAside="asideOpen = !asideOpen"
+          @openThemeSelector="currentModal = 'theme'"
+          @openSettings="openSettingsModal('general')"
+          @openSecuritySettings="openSettingsModal('security')"
+          @openAccountModal="currentModal = 'account'"
+          @openMesh="$router.push('/mesh')"
+          @signOut="signOutAccount"
+          @lockNow="lockAppNow"
+        />
 
-      <div
-        v-if="pendingAlert && dismissedAlertId !== pendingAlert.inference_id"
-        class="alert-banner"
-        :class="{ 'alert-priority': pendingAlert.is_this_device_priority }"
-      >
-        <div class="alert-main">
-          <span class="badge" :class="pendingAlert.is_this_device_priority ? 'badge-accent' : ''">
-            {{
-              pendingAlert.is_this_device_priority
-                ? 'PRIORITY DEVICE'
-                : `PRIORITY: ${pendingAlert.priority_device_name || 'OTHER DEVICE'}`
-            }}
-          </span>
-          <strong>
-            Switch {{ pendingAlert.from_label || 'idle' }} → {{ pendingAlert.title }}?
-          </strong>
-          <span class="mono alert-conf">
-            {{ Math.round(pendingAlert.confidence * 100) }}%
-          </span>
+        <error-display v-if="globalError" :errorText="globalError" @dismiss="globalError = ''" />
+
+        <div
+          v-if="pendingAlert && dismissedAlertId !== pendingAlert.inference_id"
+          class="alert-banner"
+          :class="{ 'alert-priority': pendingAlert.is_this_device_priority }"
+        >
+          <div class="alert-main">
+            <span class="badge" :class="pendingAlert.is_this_device_priority ? 'badge-accent' : ''">
+              {{
+                pendingAlert.is_this_device_priority
+                  ? 'PRIORITY DEVICE'
+                  : `PRIORITY: ${pendingAlert.priority_device_name || 'OTHER DEVICE'}`
+              }}
+            </span>
+            <strong>
+              Switch {{ pendingAlert.from_label || 'idle' }} → {{ pendingAlert.title }}?
+            </strong>
+            <span class="mono alert-conf">
+              {{ Math.round(pendingAlert.confidence * 100) }}%
+            </span>
+          </div>
+          <div class="alert-actions">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="alertBusy"
+              @click="resolvePendingAlert(true)"
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="alertBusy"
+              @click="resolvePendingAlert(false)"
+            >
+              Wrong label
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="alertBusy"
+              @click="dismissPendingAlert"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
-        <div class="alert-actions">
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="alertBusy"
-            @click="resolvePendingAlert(true)"
-          >
-            Accept
-          </button>
-          <button
-            type="button"
-            class="btn btn-danger btn-sm"
-            :disabled="alertBusy"
-            @click="resolvePendingAlert(false)"
-          >
-            Wrong label
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="alertBusy"
-            @click="dismissPendingAlert"
-          >
-            Dismiss
-          </button>
-        </div>
+
+        <main class="main-scroll">
+          <router-view :key="refreshKey" />
+        </main>
       </div>
 
-      <main class="main-scroll">
-        <router-view :key="refreshKey" />
-      </main>
-    </div>
+      <theme-selector-modal
+        v-if="currentModal === 'theme'"
+        :activeTheme="activeTheme"
+        @close="currentModal = null"
+        @themeApplied="applyTheme"
+      />
 
-    <theme-selector-modal
-      v-if="currentModal === 'theme'"
-      :activeTheme="activeTheme"
-      @close="currentModal = null"
-      @themeApplied="applyTheme"
-    />
+      <settings-modal
+        v-if="currentModal === 'settings'"
+        :initialSection="settingsSection"
+        @close="currentModal = null"
+        @saved="onSettingsSaved"
+        @imported="onLegacyImported"
+        @lockUpdated="onLockUpdated"
+      />
 
-    <settings-modal
-      v-if="currentModal === 'settings'"
-      :initialSection="settingsSection"
-      @close="currentModal = null"
-      @saved="onSettingsSaved"
-      @imported="onLegacyImported"
-      @lockUpdated="onLockUpdated"
-    />
-
-    <account-modal
-      v-if="currentModal === 'account'"
-      @close="currentModal = null"
-      @updated="onAccountUpdated"
-    />
+      <account-modal
+        v-if="currentModal === 'account'"
+        @close="currentModal = null"
+        @updated="onAccountUpdated"
+      />
+    </template>
 
     <app-lock-overlay
       v-if="lockState && lockState.mode !== 'none' && lockState.locked"
       :lockState="lockState"
-      :displayName="authState?.active_display_name || owner"
-      :avatarUrl="authState?.active_avatar_url || null"
+      :displayName="lockState.display_name || authState?.active_display_name || owner"
+      :avatarUrl="lockState.avatar_url || authState?.active_avatar_url || null"
       @unlocked="onAppUnlocked"
     />
   </div>
@@ -176,6 +178,11 @@ export default defineComponent({
       unlistenAlert: null as UnlistenFn | null,
     };
   },
+  computed: {
+    appUnlocked(): boolean {
+      return Boolean(this.lockState && (this.lockState.mode === 'none' || !this.lockState.locked));
+    },
+  },
   methods: {
     setDomTheme(themeId: ThemeId) {
       document.documentElement.setAttribute('data-theme', themeId);
@@ -191,6 +198,7 @@ export default defineComponent({
       }
     },
     async refreshMeta() {
+      if (!this.appUnlocked) return;
       try {
         const [info, theme, auth, lock] = await Promise.all([
           invoke<MeshInfoDto>('get_mesh_info'),
@@ -226,13 +234,16 @@ export default defineComponent({
     },
     async lockAppNow() {
       try {
+        this.currentModal = null;
+        this.asideOpen = false;
         this.lockState = await invoke<DeviceLockStateDto>('lock_app_now');
       } catch (e) {
         this.globalError = formatError(e);
       }
     },
-    onAppUnlocked(next: DeviceLockStateDto) {
+    async onAppUnlocked(next: DeviceLockStateDto) {
       this.lockState = next;
+      await this.refreshMeta();
     },
     onLockUpdated(next: DeviceLockStateDto) {
       this.lockState = next;
@@ -264,6 +275,7 @@ export default defineComponent({
       }
     },
     onUserActivityPing() {
+      if (!this.appUnlocked) return;
       const now = Date.now();
       if (now - this.lastPingMs < 10_000) return;
       this.lastPingMs = now;
@@ -282,13 +294,19 @@ export default defineComponent({
   },
   async mounted() {
     try {
-      const theme = await invoke<ThemeId>('get_theme');
+      const [theme, lock] = await Promise.all([
+        invoke<ThemeId>('get_theme'),
+        invoke<DeviceLockStateDto>('get_device_lock_state'),
+      ]);
       this.setDomTheme(theme || 'void');
+      this.lockState = lock;
     } catch (e) {
       this.globalError = formatError(e);
     }
 
-    await this.refreshMeta();
+    if (this.appUnlocked) {
+      await this.refreshMeta();
+    }
     try {
       const granted = await isPermissionGranted();
       if (!granted) {
