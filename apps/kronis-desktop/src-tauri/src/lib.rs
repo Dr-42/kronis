@@ -1,4 +1,5 @@
 mod commands;
+mod health_analytics;
 mod live;
 mod sun;
 pub mod theme;
@@ -133,11 +134,12 @@ fn spawn_daemon_ui_bridge(app: tauri::AppHandle) {
                         let _ = app.emit("kronis-block-alert", &dto.pending_alert);
                     }
                     let summary_key = format!(
-                        "{}:{}:{:?}:{:?}",
+                        "{}:{}:{:?}:{:?}:{:?}",
                         dto.total_events,
                         dto.devices.len(),
                         dto.latest_motion_pattern,
-                        alert_id
+                        alert_id,
+                        dto.active_theme
                     );
                     if summary_key != last_hash {
                         last_hash = summary_key;
@@ -234,6 +236,7 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::get_fitness_snapshot,
+            commands::get_health_telemetry_series,
             commands::pin_static_zone_now,
             sun::get_sun_hours,
             theme::get_theme,

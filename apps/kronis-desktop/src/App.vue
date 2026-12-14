@@ -151,11 +151,17 @@ export default defineComponent({
     },
     async refreshMeta() {
       try {
-        const info = await invoke<MeshInfoDto>('get_mesh_info');
+        const [info, theme] = await Promise.all([
+          invoke<MeshInfoDto>('get_mesh_info'),
+          invoke<ThemeId>('get_theme'),
+        ]);
         this.crsqliteLoaded = info.crsqlite_loaded;
         this.owner = info.owner;
         this.space = info.space;
         this.pendingAlert = info.live.pending_alert;
+        if (theme && theme !== this.activeTheme) {
+          this.setDomTheme(theme);
+        }
       } catch (e) {
         this.globalError = formatError(e);
       }

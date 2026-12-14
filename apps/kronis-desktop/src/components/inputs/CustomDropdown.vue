@@ -147,11 +147,14 @@ export default defineComponent({
       this.isOpen = true;
       document.addEventListener('pointerdown', this.handleOutsidePointer, true);
       document.addEventListener('keydown', this.handleKeydown);
-      window.addEventListener('resize', this.close);
+      window.addEventListener('resize', this.handleResize);
+      window.visualViewport?.addEventListener('resize', this.handleResize);
       window.addEventListener('scroll', this.handleScroll, true);
       this.$nextTick(() => {
-        const input = this.$refs.searchInput as HTMLInputElement | undefined;
-        input?.focus();
+        if (!window.matchMedia('(pointer: coarse)').matches) {
+          const input = this.$refs.searchInput as HTMLInputElement | undefined;
+          input?.focus();
+        }
       });
     },
     close() {
@@ -160,18 +163,24 @@ export default defineComponent({
       this.searchQuery = '';
       document.removeEventListener('pointerdown', this.handleOutsidePointer, true);
       document.removeEventListener('keydown', this.handleKeydown);
-      window.removeEventListener('resize', this.close);
+      window.removeEventListener('resize', this.handleResize);
+      window.visualViewport?.removeEventListener('resize', this.handleResize);
       window.removeEventListener('scroll', this.handleScroll, true);
     },
     select(opt: DropdownOption) {
       this.$emit('update:modelValue', opt.value);
       this.close();
     },
+    handleResize() {
+      if (!this.isOpen) return;
+      this.reposition();
+    },
     reposition() {
       const root = this.$refs.root as HTMLElement | undefined;
       if (!root) return;
       const rect = root.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+      const spaceBelow = viewportHeight - rect.bottom - 12;
       const spaceAbove = rect.top - 12;
       const flip = spaceBelow < 180 && spaceAbove > spaceBelow;
       this.openAbove = flip;
@@ -199,6 +208,11 @@ export default defineComponent({
       const menu = this.$refs.menu as HTMLElement | undefined;
       const target = ev.target as Node | null;
       if (menu && target && menu.contains(target)) {
+        return;
+      }
+      const searchInput = this.$refs.searchInput as HTMLInputElement | undefined;
+      if (searchInput && document.activeElement === searchInput) {
+        this.reposition();
         return;
       }
       this.close();

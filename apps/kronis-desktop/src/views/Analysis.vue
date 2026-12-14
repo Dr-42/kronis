@@ -132,10 +132,17 @@
             <div class="hk-val mono">{{ Math.round(healthTotals.activeMinutes) }} min</div>
           </div>
           <div class="hk-tile">
-            <div class="hk-label">Mean / Peak HR</div>
+            <div class="hk-label">Rest P10 / Mean / Peak HR</div>
             <div class="hk-val mono">
-              {{ healthTotals.avgHr !== null ? Math.round(healthTotals.avgHr) : '—' }} /
-              {{ healthTotals.maxHr !== null ? Math.round(healthTotals.maxHr) : '—' }} bpm
+              {{ healthTelemetry?.summary.resting_hr_p10 ? Math.round(healthTelemetry.summary.resting_hr_p10) : '—' }} /
+              {{ healthTotals.avgHr !== null ? Math.round(healthTotals.avgHr) : (healthTelemetry?.summary.mean_hr_bpm ? Math.round(healthTelemetry.summary.mean_hr_bpm) : '—') }} /
+              {{ healthTotals.maxHr !== null ? Math.round(healthTotals.maxHr) : (healthTelemetry?.summary.max_hr_bpm ? Math.round(healthTelemetry.summary.max_hr_bpm) : '—') }} bpm
+            </div>
+          </div>
+          <div class="hk-tile">
+            <div class="hk-label">Watch On-Body</div>
+            <div class="hk-val mono">
+              {{ healthTelemetry?.summary.worn_pct !== null && healthTelemetry?.summary.worn_pct !== undefined ? healthTelemetry.summary.worn_pct + '%' : '—' }}
             </div>
           </div>
           <div class="hk-tile">
@@ -150,7 +157,7 @@
       <div class="analysis-grid">
         <div class="card">
           <div class="trend-head">
-            <div class="section-label" style="margin: 0">Daily Steps &amp; Active Energy</div>
+            <div class="section-label" style="margin: 0">Daily Health Multi-Metric</div>
             <span class="badge">{{ filteredDailyHealth.length }} days</span>
           </div>
           <health-trend-chart
@@ -158,6 +165,41 @@
             :dailySummaries="filteredDailyHealth"
           />
           <div v-else class="empty-msg">No daily health summaries in this range.</div>
+        </div>
+
+        <div class="card">
+          <div class="trend-head">
+            <div class="section-label" style="margin: 0">Heart Rate, Zones &amp; Circadian</div>
+            <span class="badge" v-if="healthTelemetry">{{ healthTelemetry.summary.hr_samples_total }} HR pts</span>
+          </div>
+          <heart-rate-telemetry-chart
+            v-if="healthTelemetry"
+            :telemetry="healthTelemetry"
+          />
+          <div v-else class="empty-msg">No continuous HR samples in this range.</div>
+        </div>
+      </div>
+
+      <div class="analysis-grid">
+        <div class="card">
+          <div class="trend-head">
+            <div class="section-label" style="margin: 0">Physiology by Activity</div>
+            <span class="badge" v-if="healthTelemetry">{{ healthTelemetry.activity_physiology.length }} activities</span>
+          </div>
+          <div v-if="healthTelemetry && healthTelemetry.activity_physiology.length > 0" class="breakdown-list">
+            <div v-for="ap in healthTelemetry.activity_physiology" :key="'ap-' + ap.activity_type" class="bd-row">
+              <span class="bd-name">
+                <span class="bd-dot" :style="{ background: colorFor(ap.activity_type) }"></span>
+                {{ labelFor(ap.activity_type) }}
+              </span>
+              <span class="mono bd-val">
+                {{ formatTotal(ap.duration_ms) }} ·
+                {{ ap.avg_hr_bpm ? Math.round(ap.avg_hr_bpm) + ' bpm' : '—' }}
+                {{ ap.steps_est > 0 ? '· ' + ap.steps_est + ' st' : '' }}
+              </span>
+            </div>
+          </div>
+          <div v-else class="empty-msg">No physiological activity correlation in this range.</div>
         </div>
 
         <div class="card">
@@ -195,12 +237,14 @@ import { invoke } from '@tauri-apps/api/core';
 import PieChart from '../components/charts/PieChart.vue';
 import TrendChart from '../components/charts/TrendChart.vue';
 import HealthTrendChart from '../components/charts/HealthTrendChart.vue';
+import HeartRateTelemetryChart from '../components/charts/HeartRateTelemetryChart.vue';
 import ErrorDisplay from '../components/subviews/ErrorDisplay.vue';
 import {
   ActivityTypeDto,
   AnalysisSummary,
   DailyHealthSummaryPayload,
   FitnessSnapshotDto,
+  HealthTelemetrySeriesDto,
   HomeStateDto,
   WorkoutWithRouteDto,
   activityColor,
@@ -216,6 +260,7 @@ export default defineComponent({
     PieChart,
     TrendChart,
     HealthTrendChart,
+    HeartRateTelemetryChart,
     ErrorDisplay,
   },
   data() {
@@ -229,6 +274,7 @@ export default defineComponent({
       selectedTypes: [] as string[],
       includeHealth: true,
       fitnessSnapshot: null as FitnessSnapshotDto | null,
+      healthTelemetry: null as HealthTelemetrySeriesDto | null,
       errorText: '',
     };
   },
@@ -344,7 +390,7 @@ export default defineComponent({
           2,
           Math.min(365, Math.ceil((Date.now() - this.startMs) / 86_400_000) + 2)
         );
-        const [summary, home, fitness] = await Promise.all([
+        const [summary, home, fitness, telemetry] = await Promise.all([
           invoke<AnalysisSummary>('get_analysis', {
             startMs: this.startMs,
             endMs: this.endMs,
@@ -356,11 +402,18 @@ export default defineComponent({
           this.includeHealth
             ? invoke<FitnessSnapshotDto>('get_fitness_snapshot', { days: lookbackDays })
             : Promise.resolve(this.fitnessSnapshot),
+          this.includeHealth
+            ? invoke<HealthTelemetrySeriesDto>('get_health_telemetry_series', {
+                startMs: this.startMs,
+                endMs: this.endMs,
+              })
+            : Promise.resolve(this.healthTelemetry),
         ]);
         this.summary = summary;
         this.activityTypes = home.activity_types;
         if (this.includeHealth) {
           this.fitnessSnapshot = fitness;
+          this.healthTelemetry = telemetry;
         }
       } catch (e) {
         this.errorText = formatError(e);
@@ -406,9 +459,8 @@ export default defineComponent({
 
 <style scoped>
 .analysis-view {
-  padding: 1.35rem 1.5rem 2rem;
-  max-width: 1200px;
-  margin: 0 auto;
+  padding: 1.25rem 1.5rem 2rem;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 1rem;

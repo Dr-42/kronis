@@ -214,9 +214,8 @@ export default defineComponent({
 
 <style scoped>
 .history-view {
-  padding: 1.35rem 1.5rem 2rem;
-  max-width: 1120px;
-  margin: 0 auto;
+  padding: 1.25rem 1.5rem 2rem;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 1rem;

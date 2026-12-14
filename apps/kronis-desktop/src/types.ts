@@ -116,6 +116,7 @@ export interface LiveTelemetryDto {
   priority_device_name: string | null;
   pending_alert: BlockAlertDto | null;
   devices: DevicePresenceDto[];
+  active_theme?: ThemeId | null;
 }
 
 export interface DevicePresenceDto {
@@ -347,6 +348,66 @@ export interface FitnessSnapshotDto {
   today: DailyHealthSummaryPayload;
   daily_history: DailyHealthSummaryPayload[];
   workouts: WorkoutWithRouteDto[];
+}
+
+export interface HrSeriesPointDto {
+  ts_ms: number;
+  label: string;
+  avg_bpm: number;
+  min_bpm: number;
+  max_bpm: number;
+  samples: number;
+}
+
+export interface HrZoneDto {
+  key: string;
+  label: string;
+  range: string;
+  color: string;
+  count: number;
+  percentage: number;
+}
+
+export interface CircadianHourDto {
+  hour: number;
+  label: string;
+  avg_hr_bpm: number | null;
+  hr_samples: number;
+  steps_est: number;
+  motion_intensity: number;
+}
+
+export interface ActivityPhysiologyDto {
+  activity_type: string;
+  duration_ms: number;
+  avg_hr_bpm: number | null;
+  min_hr_bpm: number | null;
+  max_hr_bpm: number | null;
+  hr_samples: number;
+  steps_est: number;
+  avg_motion: number | null;
+}
+
+export interface HealthPhysioSummaryDto {
+  hr_samples_total: number;
+  mean_hr_bpm: number | null;
+  resting_hr_p10: number | null;
+  min_hr_bpm: number | null;
+  max_hr_bpm: number | null;
+  avg_battery_pct: number | null;
+  worn_pct: number | null;
+  steps_from_telemetry: number;
+  telemetry_events_scanned: number;
+}
+
+export interface HealthTelemetrySeriesDto {
+  start_ms: number;
+  end_ms: number;
+  hr_series: HrSeriesPointDto[];
+  hr_zones: HrZoneDto[];
+  hourly_circadian: CircadianHourDto[];
+  activity_physiology: ActivityPhysiologyDto[];
+  summary: HealthPhysioSummaryDto;
 }
 
 export interface SunHoursDto {

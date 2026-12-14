@@ -91,6 +91,12 @@ class MainActivity : TauriActivity() {
     if (Build.VERSION.SDK_INT >= 36) {
       perms.add("android.permission.ACCESS_LOCAL_NETWORK")
     }
+    if (Build.VERSION.SDK_INT >= 34) {
+      perms.add("android.permission.health.READ_HEART_RATE")
+      perms.add("android.permission.health.READ_SLEEP")
+      perms.add("android.permission.health.READ_STEPS")
+      perms.add("android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND")
+    }
     val missing = perms.filter {
       ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
     }

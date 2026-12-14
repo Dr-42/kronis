@@ -51,7 +51,7 @@ class CollectorService : Service(), SensorEventListener {
         private const val DUMP_INTERVAL_IDLE_MS = 900_000L // 15 min when off-body/charging
         private const val DUMP_BACKOFF_MS = 300_000L
         private const val HR_SAMPLE_WINDOW_MS = 15_000L
-        private const val HR_CYCLE_INTERVAL_MS = 300_000L
+        private const val HR_CYCLE_INTERVAL_MS = 3_600_000L // Hourly passive-friendly HR probe
         private const val IMU_BURST_WINDOW_MS = 10_000L // 10s passive accel+gyro capture burst
         private const val IMU_MOTION_COOLDOWN_MS = 180_000L // max 1 burst / 3 min on motion
         private const val IMU_PERIODIC_INTERVAL_MS = 600_000L // 10 min stationary baseline check

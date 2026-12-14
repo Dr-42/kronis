@@ -363,6 +363,119 @@ impl KronisDb {
         Ok(merged_count)
     }
 
+    /// Reconciles an automatically detected sleep interval (e.g., Watch / OHealth via Health Connect)
+    /// into contiguous CRDT TimeBlocks without overwriting explicit manual entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_sleep_session_block(
+        &self,
+        owner: &str,
+        space: &str,
+        start_ms: i64,
+        end_ms: i64,
+        title: &str,
+        evidence_tag: &str,
+    ) -> Result<bool> {
+        // Ignore micro-segments < 15 minutes
+        if end_ms <= start_ms || (end_ms - start_ms) < 900_000 {
+            return Ok(false);
+        }
+
+        let node_id = format!("sleep:hc:{start_ms}:{end_ms}");
+        if let Some(existing) = self.get_node(&node_id)?
+            && !existing.deleted
+        {
+            return Ok(false);
+        }
+
+        let overlapping = self.query_timeblocks_overlapping(start_ms, end_ms, space)?;
+        let span = (end_ms - start_ms) as f64;
+        for b in &overlapping {
+            let bs = b.payload.start_ms.max(start_ms);
+            let be = b.payload.end_ms.unwrap_or(end_ms).min(end_ms);
+            let ov = (be - bs).max(0) as f64;
+            if (b.payload.activity_type == "sleep" || b.payload.source == "manual")
+                && ov / span >= 0.40
+            {
+                return Ok(false);
+            }
+        }
+
+        let ts = now_ms();
+        // Trim any automatic/non-manual block that spans over [start_ms, end_ms]
+        for b in overlapping {
+            if b.payload.source == "manual" || b.payload.activity_type == "sleep" {
+                continue;
+            }
+            if let Some(mut node) = self.get_node(&b.id)? {
+                let orig_end = b.payload.end_ms;
+                if b.payload.start_ms < start_ms {
+                    let mut p = b.payload.clone();
+                    p.end_ms = Some(start_ms);
+                    node.updated_at = ts;
+                    node.payload = serde_json::to_value(&p)?;
+                    self.upsert_node(&node)?;
+
+                    if orig_end.is_none() || orig_end.is_some_and(|e| e > end_ms) {
+                        let tail_payload = TimeBlockPayload {
+                            start_ms: end_ms,
+                            end_ms: orig_end,
+                            activity_type: b.payload.activity_type,
+                            title: b.payload.title,
+                            source: b.payload.source,
+                            confidence: b.payload.confidence,
+                            evidence: b.payload.evidence,
+                        };
+                        self.upsert_node(&Node {
+                            id: new_uuid_v7(),
+                            kind: "TimeBlock".to_string(),
+                            space: space.to_string(),
+                            owner: owner.to_string(),
+                            created_at: end_ms,
+                            updated_at: ts,
+                            deleted: false,
+                            payload: serde_json::to_value(&tail_payload)?,
+                        })?;
+                    }
+                } else if orig_end.is_some_and(|e| e <= end_ms) {
+                    self.tombstone_node(&b.id, ts)?;
+                } else {
+                    let mut p = b.payload.clone();
+                    p.start_ms = end_ms;
+                    node.updated_at = ts;
+                    node.payload = serde_json::to_value(&p)?;
+                    self.upsert_node(&node)?;
+                }
+            }
+        }
+
+        let clean_title = if title.trim().is_empty() {
+            "Sleep"
+        } else {
+            title.trim()
+        };
+        let sleep_payload = TimeBlockPayload {
+            start_ms,
+            end_ms: Some(end_ms),
+            activity_type: "sleep".to_string(),
+            title: clean_title.to_string(),
+            source: "health_connect".to_string(),
+            confidence: Some(0.95),
+            evidence: vec![evidence_tag.to_string()],
+        };
+        self.upsert_node(&Node {
+            id: node_id,
+            kind: "TimeBlock".to_string(),
+            space: space.to_string(),
+            owner: owner.to_string(),
+            created_at: start_ms,
+            updated_at: ts,
+            deleted: false,
+            payload: serde_json::to_value(&sleep_payload)?,
+        })?;
+        let _ = self.merge_adjacent_same_type_blocks(space, 60_000);
+        Ok(true)
+    }
+
     pub fn compute_analysis(
         &self,
         start_ms: i64,
@@ -565,5 +678,60 @@ mod tests {
         assert_eq!(all[0].payload.start_ms, t0 - 120_000);
         assert!(all[0].payload.end_ms.is_none());
         assert_eq!(all[0].payload.evidence.len(), 4);
+    }
+
+    #[test]
+    fn sleep_session_reconciles_over_non_manual_block_idempotently() {
+        let db = KronisDb::open_in_memory().expect("open");
+        let t0 = 1_797_100_000_000i64;
+        db.start_or_switch_timeblock(
+            "dr42",
+            "private",
+            t0,
+            "break.rest",
+            "Rest",
+            "inference_accepted",
+            vec![],
+        )
+        .expect("rest");
+
+        let sleep_start = t0 + 3_600_000;
+        let sleep_end = sleep_start + 7 * 3_600_000;
+        let inserted = db
+            .upsert_sleep_session_block(
+                "dr42",
+                "private",
+                sleep_start,
+                sleep_end,
+                "Sleep (Watch)",
+                "ohealth:health_connect",
+            )
+            .expect("sleep insert");
+        assert!(inserted);
+
+        let inserted_again = db
+            .upsert_sleep_session_block(
+                "dr42",
+                "private",
+                sleep_start,
+                sleep_end,
+                "Sleep (Watch)",
+                "ohealth:health_connect",
+            )
+            .expect("idempotent");
+        assert!(!inserted_again);
+
+        let all = db
+            .query_timeblocks_overlapping(t0, sleep_end + 1_000_000, "private")
+            .expect("query");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].payload.activity_type, "break.rest");
+        assert_eq!(all[0].payload.end_ms, Some(sleep_start));
+        assert_eq!(all[1].payload.activity_type, "sleep");
+        assert_eq!(all[1].payload.start_ms, sleep_start);
+        assert_eq!(all[1].payload.end_ms, Some(sleep_end));
+        assert_eq!(all[2].payload.activity_type, "break.rest");
+        assert_eq!(all[2].payload.start_ms, sleep_end);
+        assert!(all[2].payload.end_ms.is_none());
     }
 }

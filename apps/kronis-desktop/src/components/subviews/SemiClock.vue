@@ -325,21 +325,21 @@ export default defineComponent({
 
 .semiclock-body {
   display: grid;
-  grid-template-columns: minmax(200px, 1.5fr) minmax(130px, 1fr);
-  gap: 0.75rem;
+  grid-template-columns: minmax(0, 1.45fr) minmax(98px, 1fr);
+  gap: 0.65rem;
   align-items: center;
 }
 
 .clock-svg {
   width: 100%;
-  max-height: 195px;
+  max-height: 210px;
 }
 
 .legend-list {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  max-height: 165px;
+  gap: 0.32rem;
+  max-height: 175px;
   overflow-y: auto;
   padding-right: 0.25rem;
 }
@@ -347,7 +347,7 @@ export default defineComponent({
 .legend-item {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.4rem;
   font-size: 11px;
   color: var(--text-2);
 }
@@ -371,9 +371,20 @@ export default defineComponent({
   font-style: italic;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 480px) {
   .semiclock-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1.35fr) minmax(88px, 1fr);
+    gap: 0.45rem;
+  }
+
+  .legend-item {
+    font-size: 10px;
+    gap: 0.3rem;
+  }
+
+  .legend-swatch {
+    width: 8px;
+    height: 8px;
   }
 }
 </style>

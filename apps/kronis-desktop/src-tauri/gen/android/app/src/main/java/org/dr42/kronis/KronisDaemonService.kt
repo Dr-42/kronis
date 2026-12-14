@@ -67,8 +67,9 @@ class KronisDaemonService : Service() {
         val radiusM: Double
     )
 
-    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private val scheduler = Executors.newScheduledThreadPool(2)
     private var widgetRefreshFuture: ScheduledFuture<*>? = null
+    private var healthConnectFuture: ScheduledFuture<*>? = null
     private var locationManager: LocationManager? = null
     @Volatile
     private var gpsActive: Boolean = false
@@ -91,13 +92,30 @@ class KronisDaemonService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = buildNotification("Mesh, health & widget daemon active")
-        if (Build.VERSION.SDK_INT >= 29) {
-            val types = if (hasLocationPermission()) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            val desiredTypes = if (hasLocationPermission()) {
+                baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            } else {
+                baseType
+            }
+            try {
+                startForeground(NOTIF_ID, notification, desiredTypes)
+            } catch (_: SecurityException) {
+                // Background start (boot/package-replaced) cannot claim foreground-only location; keep hub alive.
+                startForeground(NOTIF_ID, notification, baseType)
+            }
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            val desiredTypes = if (hasLocationPermission()) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             }
-            startForeground(NOTIF_ID, notification, types)
+            try {
+                startForeground(NOTIF_ID, notification, desiredTypes)
+            } catch (_: SecurityException) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
         } else {
             startForeground(NOTIF_ID, notification)
         }
@@ -106,8 +124,24 @@ class KronisDaemonService : Service() {
             isRunning = true
             startNativeDaemon()
             startWidgetAndGpsLoop()
+            startHealthConnectSyncLoop()
         }
         return START_STICKY
+    }
+
+    private fun startHealthConnectSyncLoop() {
+        healthConnectFuture?.cancel(false)
+        val appCtx = applicationContext
+        healthConnectFuture = scheduler.scheduleWithFixedDelay({
+            try {
+                val synced = HealthConnectSync.syncIfPermitted(appCtx)
+                if (synced > 0) {
+                    KronisWidgetProvider.refreshAllWidgets(appCtx)
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("KRONIS_HC", "HealthConnect sync loop error", t)
+            }
+        }, 8, 300, TimeUnit.SECONDS)
     }
 
     private fun startNativeDaemon() {

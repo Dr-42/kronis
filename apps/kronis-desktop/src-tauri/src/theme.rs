@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use kronis_core::{types::now_ms, KronisDb, Node};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::commands::{nudge_daemon, AppState};
 
 pub const VALID_THEMES: [&str; 12] = [
     "void",
@@ -21,6 +24,8 @@ pub const VALID_THEMES: [&str; 12] = [
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ThemeFile {
     theme_id: String,
+    #[serde(default)]
+    updated_at: i64,
 }
 
 fn default_location_zone() -> String {
@@ -204,29 +209,145 @@ pub fn save_mesh_config_file(data_dir: &Path, config: &MeshConfigDto) -> Result<
     std::fs::write(&path, json).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn get_theme(app: AppHandle) -> Result<String, String> {
-    let dir = resolve_data_dir(&app)?;
-    let path = dir.join("theme.json");
+pub fn pref_theme_node_id(space: &str) -> String {
+    format!("pref:{space}:ui_theme")
+}
+
+pub fn load_local_theme_file(data_dir: &Path) -> Option<(String, i64)> {
+    let path = data_dir.join("theme.json");
     if !path.exists() {
-        return Ok("void".to_string());
+        return None;
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    if let Ok(parsed) = serde_json::from_str::<ThemeFile>(&raw)
-        && VALID_THEMES.contains(&parsed.theme_id.as_str()) {
-            return Ok(parsed.theme_id);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed = serde_json::from_str::<ThemeFile>(&raw).ok()?;
+    if VALID_THEMES.contains(&parsed.theme_id.as_str()) {
+        Some((parsed.theme_id, parsed.updated_at))
+    } else {
+        None
+    }
+}
+
+pub fn write_local_theme_file(data_dir: &Path, theme_id: &str, updated_at: i64) -> Result<(), String> {
+    let path = data_dir.join("theme.json");
+    let json = serde_json::to_string_pretty(&ThemeFile {
+        theme_id: theme_id.to_string(),
+        updated_at,
+    })
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+pub fn read_synced_theme(db: &KronisDb, space: &str) -> Option<(String, i64)> {
+    let node = db.get_node(&pref_theme_node_id(space)).ok().flatten()?;
+    if node.deleted {
+        return None;
+    }
+    let theme_id = node
+        .payload
+        .get("theme_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())?;
+    if VALID_THEMES.contains(&theme_id.as_str()) {
+        Some((theme_id, node.updated_at))
+    } else {
+        None
+    }
+}
+
+pub fn write_synced_theme(
+    db: &KronisDb,
+    owner: &str,
+    space: &str,
+    theme_id: &str,
+    ts_ms: i64,
+) -> Result<(), String> {
+    let id = pref_theme_node_id(space);
+    let created_at = db
+        .get_node(&id)
+        .ok()
+        .flatten()
+        .map(|n| n.created_at)
+        .unwrap_or(ts_ms);
+    let node = Node {
+        id,
+        kind: "UserPreference".to_string(),
+        space: space.to_string(),
+        owner: owner.to_string(),
+        created_at,
+        updated_at: ts_ms,
+        deleted: false,
+        payload: serde_json::json!({
+            "key": "ui_theme",
+            "theme_id": theme_id,
+        }),
+    };
+    db.upsert_node(&node).map_err(|e| e.to_string())
+}
+
+pub fn resolve_effective_theme(data_dir: &Path, db: &KronisDb, owner: &str, space: &str) -> String {
+    let local = load_local_theme_file(data_dir);
+    let synced = read_synced_theme(db, space);
+    match (local, synced) {
+        (Some((l_theme, l_ts)), Some((s_theme, s_ts))) => {
+            if s_ts >= l_ts {
+                if s_theme != l_theme || s_ts > l_ts {
+                    let _ = write_local_theme_file(data_dir, &s_theme, s_ts);
+                }
+                s_theme
+            } else {
+                let _ = write_synced_theme(db, owner, space, &l_theme, l_ts);
+                l_theme
+            }
         }
-    Ok("void".to_string())
+        (None, Some((s_theme, s_ts))) => {
+            let _ = write_local_theme_file(data_dir, &s_theme, s_ts);
+            s_theme
+        }
+        (Some((l_theme, l_ts)), None) => {
+            let sync_ts = if l_ts > 0 { l_ts } else { now_ms() };
+            let _ = write_synced_theme(db, owner, space, &l_theme, sync_ts);
+            l_theme
+        }
+        (None, None) => "void".to_string(),
+    }
 }
 
 #[tauri::command]
-pub fn save_theme(theme_id: String, app: AppHandle) -> Result<(), String> {
+pub async fn get_theme(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let dir = resolve_data_dir(&app)?;
+    let owner = state.owner.lock().await.clone();
+    let space = state.space.lock().await.clone();
+    let db = state.db.lock().await;
+    Ok(resolve_effective_theme(&dir, &db, &owner, &space))
+}
+
+#[tauri::command]
+pub async fn save_theme(
+    theme_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     if !VALID_THEMES.contains(&theme_id.as_str()) {
         return Err(format!("unsupported theme: {theme_id}"));
     }
     let dir = resolve_data_dir(&app)?;
-    let path = dir.join("theme.json");
-    let json = serde_json::to_string_pretty(&ThemeFile { theme_id }).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    let ts_ms = now_ms();
+    write_local_theme_file(&dir, &theme_id, ts_ms)?;
+    let owner = state.owner.lock().await.clone();
+    let space = state.space.lock().await.clone();
+    {
+        let db = state.db.lock().await;
+        write_synced_theme(&db, &owner, &space, &theme_id, ts_ms)?;
+    }
+    {
+        let mut live_st = state.live.status.lock().await;
+        live_st.active_theme = Some(theme_id);
+    }
+    let _ = app.emit("kronis-updated", ts_ms);
+    if state.daemon_managed {
+        nudge_daemon("/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
+    }
     Ok(())
 }

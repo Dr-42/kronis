@@ -469,9 +469,8 @@ export default defineComponent({
 
 <style scoped>
 .home-view {
-  padding: 1.35rem 1.5rem 2rem;
-  max-width: 1240px;
-  margin: 0 auto;
+  padding: 1.25rem 1.5rem 2rem;
+  width: 100%;
 }
 
 .header-actions {
@@ -564,9 +563,15 @@ export default defineComponent({
 
 .home-grid {
   display: grid;
-  grid-template-columns: minmax(320px, 1.05fr) minmax(320px, 1fr);
-  gap: 1rem;
+  grid-template-columns: minmax(340px, 1.05fr) minmax(360px, 1fr);
+  gap: 1.1rem;
   align-items: start;
+}
+
+@media (min-width: 1560px) {
+  .home-grid {
+    grid-template-columns: minmax(420px, 1fr) minmax(480px, 1.25fr);
+  }
 }
 
 .left-col,

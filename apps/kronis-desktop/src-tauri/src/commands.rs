@@ -23,6 +23,9 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
 use crate::{
+    health_analytics::{
+        build_health_telemetry_series_from_data, extract_route_hr_points, HealthTelemetrySeriesDto,
+    },
     live::{LiveRuntime, LiveTelemetryDto},
     theme::{
         load_mesh_config_file, load_settings_file, save_mesh_config_file, save_settings_file,
@@ -61,7 +64,7 @@ async fn daemon_request_json<T: serde::de::DeserializeOwned>(
     resp.json::<T>().await.map_err(|e| e.to_string())
 }
 
-async fn nudge_daemon(path: &str) {
+pub(crate) async fn nudge_daemon(path: &str) {
     if let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(800))
         .build()
@@ -1123,4 +1126,30 @@ pub async fn pin_static_zone_now(
         }
     }
     Err("No recent GPS fix available on this device yet (start an outdoor workout briefly first, or enter coordinates manually in Settings).".to_string())
+}
+
+#[tauri::command]
+pub async fn get_health_telemetry_series(
+    start_ms: i64,
+    end_ms: i64,
+    state: State<'_, AppState>,
+) -> Result<HealthTelemetrySeriesDto, String> {
+    if end_ms <= start_ms {
+        return Err("end_ms must exceed start_ms".to_string());
+    }
+    let (_owner, space) = identity_snapshot(&state).await;
+    let data_dir = state.data_dir.clone();
+    let (route_hr_points, blocks) = {
+        let db = state.db.lock().await;
+        let pts = extract_route_hr_points(&db, &space, start_ms, end_ms);
+        let blks = db
+            .query_timeblocks_overlapping(start_ms, end_ms, &space)
+            .map_err(|e| e.to_string())?;
+        (pts, blks)
+    };
+    tokio::task::spawn_blocking(move || {
+        build_health_telemetry_series_from_data(&data_dir, route_hr_points, blocks, start_ms, end_ms)
+    })
+    .await
+    .map_err(|e| format!("telemetry analytics task failed: {e}"))?
 }

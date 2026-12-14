@@ -38,7 +38,10 @@ use tokio::{
 use crate::{
     commands::{human_activity_label, resolve_inference_in_db},
     sun::{cached_sun_hours_or_fallback, refresh_sun_cache},
-    theme::{load_mesh_config_file, load_settings_file, save_settings_file, StaticSafeZone},
+    theme::{
+        load_mesh_config_file, load_settings_file, resolve_effective_theme, save_settings_file,
+        StaticSafeZone,
+    },
 };
 
 const ROLLING_WINDOW_CAP: usize = 6_000;
@@ -194,6 +197,8 @@ pub struct LiveTelemetryDto {
     pub priority_device_name: Option<String>,
     pub pending_alert: Option<BlockAlertDto>,
     pub devices: Vec<DevicePresenceDto>,
+    #[serde(default)]
+    pub active_theme: Option<String>,
 }
 
 pub struct LiveRuntime {
@@ -286,6 +291,19 @@ impl LiveRuntime {
 
     pub async fn snapshot(&self) -> LiveTelemetryDto {
         self.status.lock().await.clone()
+    }
+
+    pub async fn refresh_synced_theme(&self) -> bool {
+        let owner = self.owner.lock().await.clone();
+        let space = self.space.lock().await.clone();
+        let effective = {
+            let db = self.db.lock().await;
+            resolve_effective_theme(&self.data_dir, &db, &owner, &space)
+        };
+        let mut st = self.status.lock().await;
+        let changed = st.active_theme.as_deref() != Some(effective.as_str());
+        st.active_theme = Some(effective);
+        changed
     }
 
     pub async fn refresh_space_authorization(&self) {
@@ -482,12 +500,14 @@ impl LiveRuntime {
 
         let alert_changed = self.evaluate_priority_alert().await;
         self.refresh_gps_hub_hint().await;
+        let theme_changed = self.refresh_synced_theme().await;
 
         if batch_count > 0
             || created_from_watch
             || updated_inference
             || synced_changes > 0
             || alert_changed
+            || theme_changed
         {
             self.emit_event("kronis-updated", &now_ms());
         }
@@ -586,6 +606,7 @@ impl LiveRuntime {
         let mut latest_step_counter: Option<u64> = None;
         let mut step_detector_delta: u64 = 0;
         let mut gps_points: Vec<(RoutePoint, String)> = Vec::new();
+        let mut sleep_sessions: Vec<(i64, i64, String, String)> = Vec::new();
 
         if batch.schema == 1 {
             for s in batch.samples {
@@ -645,6 +666,25 @@ impl LiveRuntime {
                     }
                     "step" => {
                         step_detector_delta = step_detector_delta.saturating_add(1);
+                    }
+                    "sleep_session" => {
+                        let start_ms = ev.extra.get("start_ms").and_then(Value::as_i64);
+                        let end_ms = ev.extra.get("end_ms").and_then(Value::as_i64);
+                        if let (Some(s_ms), Some(e_ms)) = (start_ms, end_ms) {
+                            let title = ev
+                                .extra
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Sleep")
+                                .to_string();
+                            let source = ev
+                                .extra
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ohealth:health_connect")
+                                .to_string();
+                            sleep_sessions.push((s_ms, e_ms, title, source));
+                        }
                     }
                     "gps" => {
                         let lat = ev.extra.get("lat").and_then(Value::as_f64);
@@ -829,6 +869,20 @@ impl LiveRuntime {
                     {
                         watch_mutated = true;
                     }
+                }
+            }
+        }
+
+        if !sleep_sessions.is_empty() {
+            let owner = self.owner.lock().await.clone();
+            let space = self.space.lock().await.clone();
+            let db = self.db.lock().await;
+            for (s_ms, e_ms, title, source) in sleep_sessions {
+                if db
+                    .upsert_sleep_session_block(&owner, &space, s_ms, e_ms, &title, &source)
+                    .unwrap_or(false)
+                {
+                    watch_mutated = true;
                 }
             }
         }
@@ -1825,9 +1879,19 @@ pub fn spawn_background_services(
     let hub_rt = runtime.clone();
     tokio::spawn(async move {
         let cfg = load_mesh_config_file(&hub_rt.data_dir);
-        let addr = cfg.hub_addr;
-        match TcpListener::bind(&addr).await {
-            Ok(listener) => {
+        let configured_addr = cfg.hub_addr;
+        let bound = match TcpListener::bind(&configured_addr).await {
+            Ok(listener) => Ok((listener, configured_addr)),
+            Err(first_err) if configured_addr != "0.0.0.0:11210" => {
+                match TcpListener::bind("0.0.0.0:11210").await {
+                    Ok(listener) => Ok((listener, "0.0.0.0:11210".to_string())),
+                    Err(_) => Err((first_err, configured_addr)),
+                }
+            }
+            Err(err) => Err((err, configured_addr)),
+        };
+        match bound {
+            Ok((listener, addr)) => {
                 {
                     let mut st = hub_rt.status.lock().await;
                     st.hub_running = true;
@@ -1848,7 +1912,7 @@ pub fn spawn_background_services(
                     });
                 }
             }
-            Err(err) => {
+            Err((err, addr)) => {
                 let mut st = hub_rt.status.lock().await;
                 st.hub_running = false;
                 st.hub_addr = addr;
@@ -2187,6 +2251,7 @@ async fn handle_widget_http(
             runtime.refresh_space_authorization().await;
             let _ = runtime.evaluate_priority_alert().await;
             runtime.refresh_gps_hub_hint().await;
+            let _ = runtime.refresh_synced_theme().await;
             runtime.wake_notify.notify_one();
             let _ = write_http_json(&mut stream, 200, r#"{"ok":true}"#).await;
         }

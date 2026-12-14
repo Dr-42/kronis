@@ -11,6 +11,18 @@
       </div>
 
       <div class="header-actions">
+        <div class="range-pills">
+          <button
+            v-for="d in [1, 7, 14]"
+            :key="d"
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': rangeDays === d }"
+            @click="setRangeDays(d)"
+          >
+            {{ d === 1 ? '24h' : d + 'd' }}
+          </button>
+        </div>
         <button type="button" class="btn btn-sm" :disabled="loading" @click="loadAll">
           Refresh
         </button>
@@ -20,7 +32,7 @@
     <div v-if="loading && !snapshot" class="loading-box">Loading health metrics...</div>
 
     <div v-else-if="snapshot" class="fitness-layout">
-      <!-- Today KPI Row -->
+      <!-- Today & Telemetry KPI Row -->
       <div class="kpi-grid">
         <div class="card kpi-card">
           <div class="section-label">Today Steps</div>
@@ -35,10 +47,17 @@
         <div class="card kpi-card">
           <div class="section-label">Heart Rate</div>
           <div class="kpi-val">
-            {{ snapshot.today.avg_hr_bpm ? Math.round(snapshot.today.avg_hr_bpm) + ' bpm' : '—' }}
+            {{
+              telemetry?.summary.mean_hr_bpm
+                ? Math.round(telemetry.summary.mean_hr_bpm) + ' bpm'
+                : snapshot.today.avg_hr_bpm
+                  ? Math.round(snapshot.today.avg_hr_bpm) + ' bpm'
+                  : '—'
+            }}
           </div>
-          <div class="kpi-sub" v-if="snapshot.today.max_hr_bpm">
-            min {{ Math.round(snapshot.today.min_hr_bpm || 0) }} · max {{ Math.round(snapshot.today.max_hr_bpm) }}
+          <div class="kpi-sub" v-if="telemetry?.summary.resting_hr_p10 || snapshot.today.max_hr_bpm">
+            rest {{ telemetry?.summary.resting_hr_p10 ? Math.round(telemetry.summary.resting_hr_p10) : Math.round(snapshot.today.min_hr_bpm || 0) }} · max
+            {{ telemetry?.summary.max_hr_bpm ? Math.round(telemetry.summary.max_hr_bpm) : Math.round(snapshot.today.max_hr_bpm || 0) }}
           </div>
           <div class="kpi-sub" v-else>awaiting watch HR</div>
         </div>
@@ -48,6 +67,47 @@
           <div class="kpi-sub">
             {{ gpsEnabled ? 'GPS smart-gated' : 'GPS disabled' }}
           </div>
+        </div>
+        <div class="card kpi-card">
+          <div class="section-label">Watch On-Body</div>
+          <div class="kpi-val">
+            {{ telemetry?.summary.worn_pct !== null && telemetry?.summary.worn_pct !== undefined ? telemetry.summary.worn_pct + '%' : '—' }}
+          </div>
+          <div class="kpi-sub">
+            {{ telemetry ? telemetry.summary.telemetry_events_scanned.toLocaleString() + ' probe events' : 'awaiting probe' }}
+          </div>
+        </div>
+        <div class="card kpi-card">
+          <div class="section-label">HR Samples</div>
+          <div class="kpi-val">{{ telemetry?.summary.hr_samples_total ?? snapshot.today.hr_sample_count }}</div>
+          <div class="kpi-sub" v-if="telemetry?.summary.avg_battery_pct !== null && telemetry?.summary.avg_battery_pct !== undefined">
+            avg watch batt {{ Math.round(telemetry.summary.avg_battery_pct) }}%
+          </div>
+          <div class="kpi-sub" v-else>period: {{ rangeDays === 1 ? 'last 24h' : rangeDays + 'd' }}</div>
+        </div>
+      </div>
+
+      <!-- Rich Health & Physiology Graphs -->
+      <div class="charts-grid">
+        <div class="card">
+          <div class="card-head">
+            <span class="section-label" style="margin: 0">Daily Activity &amp; HR Trends</span>
+            <span class="badge">{{ chartDailyHistory.length }} days</span>
+          </div>
+          <health-trend-chart
+            v-if="chartDailyHistory.length > 0"
+            :dailySummaries="chartDailyHistory"
+          />
+          <div v-else class="empty-msg">No daily health summaries recorded yet.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="section-label" style="margin: 0">Physiology &amp; Heart Rate Zones</span>
+            <span class="badge" v-if="telemetry">{{ telemetry.hr_series.length }} bins</span>
+          </div>
+          <heart-rate-telemetry-chart v-if="telemetry" :telemetry="telemetry" />
+          <div v-else class="empty-msg">Loading watch physiological telemetry...</div>
         </div>
       </div>
 
@@ -136,6 +196,11 @@
                   No GPS polyline recorded for this session yet ({{ selectedWorkout.payload.steps }} steps tracked).
                 </span>
               </div>
+
+              <workout-splits-chart
+                :points="selectedWorkout.points"
+                :startMs="selectedWorkout.payload.start_ms"
+              />
             </div>
           </div>
         </div>
@@ -190,6 +255,28 @@
             </div>
           </div>
 
+          <div class="card history-card" v-if="telemetry && telemetry.activity_physiology.length > 0">
+            <div class="card-head">
+              <span class="section-label" style="margin: 0">Physiology by Activity</span>
+              <span class="badge">{{ rangeDays === 1 ? '24h' : rangeDays + 'd' }}</span>
+            </div>
+            <div class="day-rows">
+              <div v-for="ap in telemetry.activity_physiology.slice(0, 8)" :key="ap.activity_type" class="day-row">
+                <span class="ap-name">
+                  <span class="ap-dot" :style="{ background: colorFor(ap.activity_type) }"></span>
+                  {{ labelFor(ap.activity_type) }}
+                </span>
+                <span class="mono">{{ formatDur(ap.duration_ms) }}</span>
+                <span class="mono" style="color: #fb7185">
+                  {{ ap.avg_hr_bpm ? Math.round(ap.avg_hr_bpm) + ' bpm' : '—' }}
+                </span>
+                <span class="mono" style="color: var(--text-2)">
+                  {{ ap.steps_est > 0 ? ap.steps_est + ' st' : (ap.avg_motion ? 'm ' + ap.avg_motion.toFixed(1) : 'still') }}
+                </span>
+              </div>
+            </div>
+          </div>
+
           <div class="card history-card">
             <div class="section-label">Daily Health Log</div>
             <div v-if="snapshot.daily_history.length === 0" class="empty-msg">No daily health summaries yet.</div>
@@ -215,21 +302,38 @@ import { defineComponent } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import ErrorDisplay from '../components/subviews/ErrorDisplay.vue';
+import HealthTrendChart from '../components/charts/HealthTrendChart.vue';
+import HeartRateTelemetryChart from '../components/charts/HeartRateTelemetryChart.vue';
+import WorkoutSplitsChart from '../components/charts/WorkoutSplitsChart.vue';
 import {
+  ActivityTypeDto,
   AppSettingsDto,
+  DailyHealthSummaryPayload,
   FitnessSnapshotDto,
+  HealthTelemetrySeriesDto,
+  HomeStateDto,
   StaticSafeZone,
   WorkoutWithRouteDto,
+  activityColor,
+  activityLabel,
   formatDurationMs,
   formatError,
 } from '../types';
 
 export default defineComponent({
   name: 'Fitness',
-  components: { ErrorDisplay },
+  components: {
+    ErrorDisplay,
+    HealthTrendChart,
+    HeartRateTelemetryChart,
+    WorkoutSplitsChart,
+  },
   data() {
     return {
       snapshot: null as FitnessSnapshotDto | null,
+      telemetry: null as HealthTelemetrySeriesDto | null,
+      activityTypes: [] as ActivityTypeDto[],
+      rangeDays: 7 as number,
       settings: null as AppSettingsDto | null,
       selectedSessionId: '' as string,
       loading: true,
@@ -248,6 +352,17 @@ export default defineComponent({
     },
     gpsEnabled(): boolean {
       return this.settings?.gps_tracking_enabled ?? true;
+    },
+    chartDailyHistory(): DailyHealthSummaryPayload[] {
+      if (!this.snapshot) return [];
+      const byDate = new Map<string, DailyHealthSummaryPayload>();
+      for (const item of this.snapshot.daily_history) {
+        byDate.set(item.date, item);
+      }
+      if (this.snapshot.today?.date) {
+        byDate.set(this.snapshot.today.date, this.snapshot.today);
+      }
+      return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
     },
     selectedWorkout(): WorkoutWithRouteDto | null {
       if (!this.snapshot || this.snapshot.workouts.length === 0) return null;
@@ -294,15 +409,31 @@ export default defineComponent({
     },
   },
   methods: {
+    async setRangeDays(days: number) {
+      this.rangeDays = days;
+      await this.loadAll();
+    },
+    colorFor(name: string): string {
+      return activityColor(this.activityTypes, name);
+    },
+    labelFor(name: string): string {
+      return activityLabel(this.activityTypes, name);
+    },
     async loadAll() {
       this.loading = true;
       try {
-        const [snap, cfg] = await Promise.all([
-          invoke<FitnessSnapshotDto>('get_fitness_snapshot', { days: 14 }),
+        const endMs = Date.now();
+        const startMs = endMs - this.rangeDays * 24 * 60 * 60 * 1000;
+        const [snap, cfg, tel, home] = await Promise.all([
+          invoke<FitnessSnapshotDto>('get_fitness_snapshot', { days: Math.max(14, this.rangeDays) }),
           invoke<AppSettingsDto>('get_settings'),
+          invoke<HealthTelemetrySeriesDto>('get_health_telemetry_series', { startMs, endMs }),
+          invoke<HomeStateDto>('get_home_state', { windowStartMs: startMs, windowEndMs: endMs }),
         ]);
         this.snapshot = snap;
         this.settings = cfg;
+        this.telemetry = tel;
+        this.activityTypes = home.activity_types;
         if (!this.selectedSessionId && snap.workouts.length > 0) {
           this.selectedSessionId = snap.workouts[0].session_id;
         }
@@ -417,6 +548,8 @@ export default defineComponent({
 
 <style scoped>
 .fitness-view {
+  padding: 1.25rem 1.5rem 2rem;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -424,8 +557,38 @@ export default defineComponent({
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0.75rem;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.range-pills {
+  display: flex;
+  gap: 0.25rem;
+}
+
+.charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+}
+
+.ap-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-weight: 600;
+}
+
+.ap-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 
 .kpi-card {
@@ -642,6 +805,15 @@ export default defineComponent({
 .empty-msg {
   font-size: 12px;
   color: var(--text-2);
+}
+
+@media (max-width: 1120px) {
+  .kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .charts-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 960px) {
