@@ -64,9 +64,20 @@ fn is_ide_app(app: Option<&str>) -> bool {
         return false;
     };
     let lower = a.to_ascii_lowercase();
-    ["code", "vscode", "neovim", "nvim", "vim", "rustrover", "zed", "ide", "emacs", "helix"]
+    if lower.contains("reader") || lower.contains("browser") || lower.contains("gaming") || lower.contains("anki") {
+        return false;
+    }
+    ["code", "vscode", "neovim", "nvim", "vim", "rustrover", "zed", "emacs", "helix", "antigravity"]
         .iter()
         .any(|k| lower.contains(k))
+}
+
+fn app_matches(app: Option<&str>, keywords: &[&str]) -> bool {
+    let Some(a) = app else {
+        return false;
+    };
+    let lower = a.to_ascii_lowercase();
+    keywords.iter().any(|k| lower.contains(k))
 }
 
 fn has_tool(tools: &[String], needle: &str) -> bool {
@@ -145,18 +156,82 @@ pub fn fuse_evidence(features: &FeatureVector, ctx: &ContextSignals) -> Vec<Fusi
         });
     }
 
-    // 4. typing_like + IDE -> coding
+    // 4. typing_like + genuine IDE -> coding
     if pattern == MotionPattern::TypingLike && is_ide_app(ctx.active_app.as_deref()) {
         let app_name = ctx.active_app.as_deref().unwrap_or("ide");
         candidates.push(FusionCandidate {
             label: "coding".to_string(),
-            confidence: 0.93,
+            confidence: 0.91,
             evidence: vec![
                 "motion:typing_like".to_string(),
                 format!("app:{app_name}"),
                 format!("screen_on:{:.2}", features.screen_on_ratio),
             ],
             rule_id: "rule.coding.ide".to_string(),
+        });
+    }
+
+    // 4b. Anki active -> study.anki
+    if !features.digital_absent && app_matches(ctx.active_app.as_deref(), &["anki"]) {
+        candidates.push(FusionCandidate {
+            label: "study.anki".to_string(),
+            confidence: 0.90,
+            evidence: vec![
+                "app:anki".to_string(),
+                format!("motion:{pattern:?}").to_ascii_lowercase(),
+            ],
+            rule_id: "rule.study.anki".to_string(),
+        });
+    }
+
+    // 4c. PDF / Pathology reader -> study.pdf or study.pathology
+    if !features.digital_absent
+        && app_matches(ctx.active_app.as_deref(), &["pdf_reader", "study_reader", "okular", "zathura", "evince"])
+    {
+        let label = if app_matches(ctx.active_app.as_deref(), &["pathology", "hist", "cytol"]) {
+            "study.pathology"
+        } else {
+            "study.pdf"
+        };
+        candidates.push(FusionCandidate {
+            label: label.to_string(),
+            confidence: 0.84,
+            evidence: vec![
+                format!("app:{}", ctx.active_app.as_deref().unwrap_or("reader")),
+                format!("motion:{pattern:?}").to_ascii_lowercase(),
+            ],
+            rule_id: "rule.study.pdf".to_string(),
+        });
+    }
+
+    // 4d. Gaming window/process active -> Gaming
+    if !features.digital_absent && app_matches(ctx.active_app.as_deref(), &["gaming", "steam", "hollow", "game"]) {
+        candidates.push(FusionCandidate {
+            label: "Gaming".to_string(),
+            confidence: 0.88,
+            evidence: vec![
+                format!("app:{}", ctx.active_app.as_deref().unwrap_or("gaming")),
+                format!("motion:{pattern:?}").to_ascii_lowercase(),
+            ],
+            rule_id: "rule.gaming.active".to_string(),
+        });
+    }
+
+    // 4e. Browser active -> reading.digital or break.rest (Propose band)
+    if !features.digital_absent && app_matches(ctx.active_app.as_deref(), &["browser", "firefox", "chromium", "chrome"]) {
+        let (label, conf) = if pattern == MotionPattern::ReadingPosture || !ctx.is_night {
+            ("reading.digital", 0.62)
+        } else {
+            ("break.rest", 0.54)
+        };
+        candidates.push(FusionCandidate {
+            label: label.to_string(),
+            confidence: conf,
+            evidence: vec![
+                "app:browser".to_string(),
+                format!("motion:{pattern:?}").to_ascii_lowercase(),
+            ],
+            rule_id: "rule.browser.digital".to_string(),
         });
     }
 

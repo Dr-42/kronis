@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -10,7 +11,7 @@ use kronis_core::{
     timeblocks::{AnalysisSummary, TimeBlockRecord},
     types::{
         new_uuid_v7, now_ms, ActivityTypePayload, Edge, InferenceBand, InferencePayload,
-        MicroLabelPayload, Node, TypeRegistryEntry,
+        MicroLabelPayload, Node, TimeBlockPayload, TypeRegistryEntry,
     },
     FitnessSnapshotDto, KronisDb,
 };
@@ -235,20 +236,48 @@ fn collect_activity_types(db: &KronisDb, space: &str) -> Result<Vec<ActivityType
     let nodes = db
         .list_nodes_by_kind("ActivityType", space)
         .map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(nodes.len());
+    let tb_nodes = db
+        .list_nodes_by_kind("TimeBlock", space)
+        .unwrap_or_default();
+
+    let mut freq: HashMap<String, (usize, i64)> = HashMap::new();
+    for tb in tb_nodes {
+        if let Ok(tp) = serde_json::from_value::<TimeBlockPayload>(tb.payload) {
+            let entry = freq.entry(tp.activity_type).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.max(tp.start_ms);
+        }
+    }
+
+    let mut by_name: HashMap<String, (i64, ActivityTypeDto)> = HashMap::new();
     for n in nodes {
         if let Ok(payload) = serde_json::from_value::<ActivityTypePayload>(n.payload) {
             let label = human_activity_label(&payload.name);
-            out.push(ActivityTypeDto {
+            let dto = ActivityTypeDto {
                 id: n.id,
-                name: payload.name,
+                name: payload.name.clone(),
                 label,
                 color_hex: payload.color_hex,
                 parent: payload.parent,
                 context_group: payload.context_group,
-            });
+            };
+            match by_name.get(&payload.name) {
+                Some((prev_ts, _)) if *prev_ts >= n.updated_at => {}
+                _ => {
+                    by_name.insert(payload.name, (n.updated_at, dto));
+                }
+            }
         }
     }
+
+    let mut out: Vec<ActivityTypeDto> = by_name.into_values().map(|(_, d)| d).collect();
+    out.sort_by(|a, b| {
+        let (ca, ta) = freq.get(&a.name).copied().unwrap_or((0, 0));
+        let (cb, tb) = freq.get(&b.name).copied().unwrap_or((0, 0));
+        cb.cmp(&ca)
+            .then_with(|| tb.cmp(&ta))
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+    });
     Ok(out)
 }
 
@@ -456,6 +485,9 @@ pub async fn split_timeblock(
         )
         .map_err(|e| e.to_string())?
     };
+    if state.daemon_managed {
+        nudge_daemon("/reload").await;
+    }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(SplitResultDto { before, after })
 }

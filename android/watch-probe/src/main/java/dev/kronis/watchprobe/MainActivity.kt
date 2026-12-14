@@ -78,6 +78,16 @@ class MainActivity : Activity() {
         }
         root.addView(stopBtn)
 
+        val dumpBtn = makeButton("Dump & Reset Log", "#1F2937") {
+            val dumpIntent = Intent(this, CollectorService::class.java).apply {
+                action = CollectorService.ACTION_DUMP_NOW
+            }
+            startService(dumpIntent)
+            feedbackView.text = "Dumping log to hub..."
+            root.postDelayed({ refreshStatus(CollectorService.isRunning) }, 1_200L)
+        }
+        root.addView(dumpBtn)
+
         val probeBtn = makeButton("Sensor Probe (43)", "#18181D") {
             startActivity(Intent(this, ProbeActivity::class.java))
         }
@@ -211,7 +221,12 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatus(running: Boolean) {
-        statusView.text = if (running) "ACTIVE · streaming :11210" else "IDLE"
+        val logKb = TelemetryLogBuffer(this).sizeBytes() / 1024L
+        statusView.text = if (running) {
+            "PASSIVE · log ${logKb}KB · :11210"
+        } else {
+            "IDLE · log ${logKb}KB"
+        }
         statusView.setTextColor(
             if (running) Color.parseColor("#22C55E") else Color.parseColor("#7A7A8C")
         )

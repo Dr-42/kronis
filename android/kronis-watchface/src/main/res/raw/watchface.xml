@@ -216,7 +216,7 @@
             </MinuteHand>
             <SecondHand resource="hand_second" x="201" y="0" width="48" height="450" pivotX="0.5" pivotY="0.5" alpha="255">
                 <Variant mode="AMBIENT" target="alpha" value="0" />
-                <Sweep />
+                <Tick />
             </SecondHand>
         </AnalogClock>
 

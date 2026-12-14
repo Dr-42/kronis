@@ -32,8 +32,18 @@
         role="listbox"
         :style="menuStyle"
       >
+        <div v-if="options.length > 8" class="dropdown-search-wrap" @click.stop>
+          <input
+            ref="searchInput"
+            v-model="searchQuery"
+            type="text"
+            class="dropdown-search"
+            placeholder="Filter tasks..."
+            @keydown.esc.stop.prevent="close"
+          />
+        </div>
         <button
-          v-for="opt in options"
+          v-for="opt in filteredOptions"
           :key="String(opt.value)"
           type="button"
           role="option"
@@ -50,7 +60,7 @@
           <span class="item-label">{{ opt.label }}</span>
           <span v-if="opt.meta" class="item-meta">{{ opt.meta }}</span>
         </button>
-        <div v-if="options.length === 0" class="dropdown-empty">No options</div>
+        <div v-if="filteredOptions.length === 0" class="dropdown-empty">No matching options</div>
       </div>
     </teleport>
   </div>
@@ -94,16 +104,26 @@ export default defineComponent({
   data() {
     return {
       isOpen: false,
+      searchQuery: '',
       menuTop: 0,
       menuLeft: 0,
       menuWidth: 200,
-      maxHeight: 220,
+      maxHeight: 240,
       openAbove: false,
     };
   },
   computed: {
     selectedOption(): DropdownOption | undefined {
       return this.options.find((opt) => opt.value === this.modelValue);
+    },
+    filteredOptions(): DropdownOption[] {
+      const q = this.searchQuery.trim().toLowerCase();
+      if (!q) return this.options;
+      return this.options.filter(
+        (opt) =>
+          opt.label.toLowerCase().includes(q) ||
+          (opt.meta ? opt.meta.toLowerCase().includes(q) : false)
+      );
     },
     menuStyle(): Record<string, string> {
       return {
@@ -123,15 +143,21 @@ export default defineComponent({
         return;
       }
       this.reposition();
+      this.searchQuery = '';
       this.isOpen = true;
       document.addEventListener('pointerdown', this.handleOutsidePointer, true);
       document.addEventListener('keydown', this.handleKeydown);
       window.addEventListener('resize', this.close);
       window.addEventListener('scroll', this.handleScroll, true);
+      this.$nextTick(() => {
+        const input = this.$refs.searchInput as HTMLInputElement | undefined;
+        input?.focus();
+      });
     },
     close() {
       if (!this.isOpen) return;
       this.isOpen = false;
+      this.searchQuery = '';
       document.removeEventListener('pointerdown', this.handleOutsidePointer, true);
       document.removeEventListener('keydown', this.handleKeydown);
       window.removeEventListener('resize', this.close);
@@ -320,6 +346,32 @@ export default defineComponent({
   font-size: 10px;
   color: var(--text-2);
   flex-shrink: 0;
+}
+
+.dropdown-search-wrap {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  padding: 0.2rem 0.2rem 0.3rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0.2rem;
+  z-index: 2;
+}
+
+.dropdown-search {
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  font-size: 11px;
+  font-family: inherit;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border-2);
+  border-radius: 4px;
+  outline: none;
+}
+
+.dropdown-search:focus {
+  border-color: var(--accent);
 }
 
 .dropdown-empty {

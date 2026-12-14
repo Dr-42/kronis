@@ -10,7 +10,7 @@ use std::{
 use chrono::{Local, TimeZone, Timelike};
 use ed25519_dalek::SigningKey;
 use kronis_ai::{
-    cluster_windows, extract_windows, fuse_top, infer_motion_pattern, ContextSignals,
+    cluster_windows, extract_windows, fuse_evidence, infer_motion_pattern, ContextSignals,
     DecisionScorer, FeedbackRecord, TelemetryEvent as AiEvent, WindowConfig,
 };
 use kronis_core::{
@@ -1203,18 +1203,22 @@ impl LiveRuntime {
             nearby_tools: Vec::new(),
             motion_hint: Some(motion),
         };
-        let candidate = fuse_top(&features, &signals);
+        let candidates = fuse_evidence(&features, &signals);
 
         let owner = self.owner.lock().await.clone();
         let space = self.space.lock().await.clone();
 
         let mut scorer = DecisionScorer::default();
+        let mut recently_rejected: HashSet<String> = HashSet::new();
         {
             let db = self.db.lock().await;
             if let Ok(labels) = db.list_nodes_by_kind("MicroLabel", &space) {
                 for n in labels {
                     if let Ok(ml) = serde_json::from_value::<MicroLabelPayload>(n.payload)
                         && ml.is_negative {
+                            if now - ml.ts_ms <= 1_800_000 {
+                                recently_rejected.insert(ml.label.to_ascii_lowercase());
+                            }
                             scorer.record_feedback(&FeedbackRecord::wrong_label(
                                 ml.label,
                                 ml.context,
@@ -1226,7 +1230,29 @@ impl LiveRuntime {
             }
         }
 
-        let scored = scorer.score_candidate(&candidate, &ctx.location_zone);
+        let mut best_scored: Option<InferencePayload> = None;
+        for cand in &candidates {
+            if recently_rejected.contains(&cand.label.to_ascii_lowercase()) {
+                continue;
+            }
+            let s = scorer.score_candidate(cand, &ctx.location_zone);
+            if s.band != InferenceBand::Suppress && s.label != "unknown" {
+                best_scored = Some(s);
+                break;
+            }
+        }
+        let scored = best_scored.unwrap_or_else(|| {
+            candidates
+                .first()
+                .map(|c| scorer.score_candidate(c, &ctx.location_zone))
+                .unwrap_or(InferencePayload {
+                    label: "unknown".to_string(),
+                    confidence: 0.0,
+                    evidence: vec!["fallback:suppressed".to_string()],
+                    band: InferenceBand::Suppress,
+                    model_version: scorer.model_version.clone(),
+                })
+        });
 
         {
             let mut st = self.status.lock().await;
@@ -1693,20 +1719,55 @@ impl LiveRuntime {
             }
         });
 
-        let quick_keys = [
+        let default_quick_keys = [
             "coding",
             "study.pathology",
             "clinical.microscopy",
             "study.anki",
             "break.rest",
             "workout",
+            "break.meal",
+            "sleep",
         ];
+        let mut usage_freq: HashMap<String, (usize, i64)> = HashMap::new();
+        for b in &week_blocks {
+            let e = usage_freq.entry(b.payload.activity_type.clone()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.max(b.payload.start_ms);
+        }
+        let mut ranked_types: Vec<(String, usize, i64)> = type_colors
+            .keys()
+            .filter_map(|name| {
+                usage_freq
+                    .get(name)
+                    .map(|(cnt, ts)| (name.clone(), *cnt, *ts))
+            })
+            .collect();
+        ranked_types.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut quick_keys: Vec<String> = ranked_types
+            .into_iter()
+            .take(8)
+            .map(|(name, _, _)| name)
+            .collect();
+        for fallback in default_quick_keys {
+            if quick_keys.len() >= 8 {
+                break;
+            }
+            if !quick_keys.iter().any(|k| k == fallback) {
+                quick_keys.push(fallback.to_string());
+            }
+        }
         let quick_labels = quick_keys
             .into_iter()
             .map(|name| WidgetQuickLabel {
-                name: name.to_string(),
-                label: human_activity_label(name),
-                color_hex: color_for(name),
+                label: human_activity_label(&name),
+                color_hex: color_for(&name),
+                name,
             })
             .collect();
 
@@ -1929,6 +1990,28 @@ async fn detect_device_context(data_dir: &Path) -> DetectedContext {
             }
     }
 
+    if !screen_locked {
+        for bin in ["qdbus-qt6", "qdbus"] {
+            if let Ok(o) = tokio::process::Command::new(bin)
+                .args([
+                    "--system",
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1/user/self",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.freedesktop.login1.User",
+                    "IdleHint",
+                ])
+                .output()
+                .await
+                && o.status.success()
+                && String::from_utf8_lossy(&o.stdout).trim() == "true"
+            {
+                screen_locked = true;
+                break;
+            }
+        }
+    }
+
     let active_app = if screen_locked {
         None
     } else {
@@ -1955,28 +2038,67 @@ async fn detect_active_app() -> Option<String> {
             }
         }
 
-    if let Ok(out) = tokio::process::Command::new("pgrep")
-        .args([
-            "-x",
-            "nvim|code|anki|okular|zathura|firefox|chromium|antigravity",
-        ])
+    // Wayland fallback: rank foreground GUI apps by live CPU% (ignoring idle background windows)
+    if let Ok(out) = tokio::process::Command::new("ps")
+        .args(["-eo", "pcpu,comm", "--sort=-pcpu", "--no-headers"])
         .output()
         .await
-        && out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-            return Some("desktop:ide_or_reader".to_string());
+        && out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines().take(25) {
+                let mut cols = line.split_whitespace();
+                let cpu: f64 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let comm = cols.next().unwrap_or("");
+                if cpu < 0.8 {
+                    continue;
+                }
+                let lower = comm.to_ascii_lowercase();
+                if ["hollow", "steam", "gamescope", "lutris", "heroic", "wine64", "retroarch"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return Some("gaming".to_string());
+                }
+                if lower.contains("anki") {
+                    return Some("anki".to_string());
+                }
+                if ["okular", "zathura", "evince", "xreader", "calibre"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return Some("pdf_reader".to_string());
+                }
+                if ["firefox", "chromium", "chrome", "brave", "zen-bin", "librewolf"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return Some("browser".to_string());
+                }
+                if ["nvim", "code", "rustrover", "zed", "antigravity", "konsole", "kitty", "alacritty"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+                {
+                    return Some("vscode".to_string());
+                }
+            }
         }
     None
 }
 
 fn categorize_window_title(title: &str) -> String {
     let lower = title.to_ascii_lowercase();
-    if lower.contains("nvim") || lower.contains("code") || lower.contains("rust") {
-        "vscode".to_string()
+    if ["hollow", "steam", "lutris", "heroic", "minecraft", "game"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        "gaming".to_string()
     } else if lower.contains("anki") {
         "anki".to_string()
     } else if lower.contains("okular") || lower.contains("zathura") || lower.contains(".pdf") {
         "pdf_reader".to_string()
-    } else if lower.contains("firefox") || lower.contains("chromium") {
+    } else if lower.contains("nvim") || lower.contains("code") || lower.contains("rust") || lower.contains("antigravity") {
+        "vscode".to_string()
+    } else if lower.contains("firefox") || lower.contains("chromium") || lower.contains("chrome") {
         "browser".to_string()
     } else {
         "desktop_app".to_string()
@@ -2064,6 +2186,7 @@ async fn handle_widget_http(
         "/reload" => {
             runtime.refresh_space_authorization().await;
             let _ = runtime.evaluate_priority_alert().await;
+            runtime.refresh_gps_hub_hint().await;
             runtime.wake_notify.notify_one();
             let _ = write_http_json(&mut stream, 200, r#"{"ok":true}"#).await;
         }
@@ -2283,6 +2406,7 @@ async fn handle_widget_http(
                     )
                     .await;
                 let _ = runtime.evaluate_priority_alert().await;
+                runtime.refresh_gps_hub_hint().await;
                 runtime.wake_notify.notify_one();
                 runtime.emit_event("kronis-updated", &now_ms());
             }
@@ -2316,6 +2440,7 @@ async fn handle_widget_http(
                         )
                         .await;
                     let _ = runtime.evaluate_priority_alert().await;
+                    runtime.refresh_gps_hub_hint().await;
                     runtime.wake_notify.notify_one();
                     runtime.emit_event("kronis-updated", &now_ms());
                 }
@@ -2338,7 +2463,7 @@ async fn write_http_json(stream: &mut TcpStream, code: u16, body: &str) -> std::
         _ => "Not Found",
     };
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;

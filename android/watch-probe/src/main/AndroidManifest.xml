@@ -66,7 +66,7 @@
                 android:value="LONG_TEXT,SHORT_TEXT" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
-                android:value="60" />
+                android:value="300" />
             <meta-data
                 android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
                 android:value="dev.kronis.watchface" />
@@ -85,7 +85,7 @@
                 android:value="SHORT_TEXT,RANGED_VALUE" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
-                android:value="60" />
+                android:value="300" />
             <meta-data
                 android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
                 android:value="dev.kronis.watchface" />
@@ -104,7 +104,7 @@
                 android:value="SHORT_TEXT" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
-                android:value="60" />
+                android:value="300" />
             <meta-data
                 android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
                 android:value="dev.kronis.watchface" />
@@ -123,7 +123,7 @@
                 android:value="SMALL_IMAGE,PHOTO_IMAGE,SHORT_TEXT" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
-                android:value="60" />
+                android:value="300" />
             <meta-data
                 android:name="com.google.android.wearable.complications.SAFE_WATCH_FACES"
                 android:value="dev.kronis.watchface" />

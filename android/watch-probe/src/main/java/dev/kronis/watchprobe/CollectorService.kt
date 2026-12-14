@@ -47,22 +47,25 @@ class CollectorService : Service(), SensorEventListener {
         private const val ALERT_CHANNEL_ID = "kronis_block_alerts"
         private const val NOTIFICATION_ID = 4201
         private const val ALERT_NOTIFICATION_ID = 4202
-        private const val FLUSH_INTERVAL_ACTIVE_MS = 30_000L
-        private const val FLUSH_INTERVAL_IDLE_MS = 120_000L
-        private const val FLUSH_BACKOFF_MS = 60_000L
-        private const val HR_SAMPLE_WINDOW_MS = 25_000L
-        private const val HR_CYCLE_INTERVAL_MS = 180_000L
-        private const val SENSOR_FIFO_IMU_US = 15_000_000 // 15s hardware sensor FIFO batch
-        private const val SENSOR_FIFO_LOW_US = 30_000_000 // 30s hardware sensor FIFO batch
+        private const val DUMP_INTERVAL_ACTIVE_MS = 300_000L // 5 min open -> stream -> reset
+        private const val DUMP_INTERVAL_IDLE_MS = 900_000L // 15 min when off-body/charging
+        private const val DUMP_BACKOFF_MS = 300_000L
+        private const val HR_SAMPLE_WINDOW_MS = 15_000L
+        private const val HR_CYCLE_INTERVAL_MS = 300_000L
+        private const val IMU_BURST_WINDOW_MS = 10_000L // 10s passive accel+gyro capture burst
+        private const val IMU_MOTION_COOLDOWN_MS = 180_000L // max 1 burst / 3 min on motion
+        private const val IMU_PERIODIC_INTERVAL_MS = 600_000L // 10 min stationary baseline check
+        private const val SENSOR_FIFO_IMU_US = 15_000_000 // 15s FIFO buffers entire 10s burst
+        private const val SENSOR_FIFO_LOW_US = 120_000_000 // 2m FIFO for passive step counter
+        private const val STAGING_FLUSH_THRESHOLD = 128
         private const val PRIORITY_GRACE_MS = 8_000L
-        private const val MAX_EVENTS = 50_000
         private const val MAX_BATCH_SIZE = 2_000
 
-        private const val TYPE_WRIST_TILT_GESTURE = 26
         private const val TYPE_SIGNIFICANT_MOTION = 17
 
         const val ACTION_START = "dev.kronis.watchprobe.action.START"
         const val ACTION_STOP = "dev.kronis.watchprobe.action.STOP"
+        const val ACTION_DUMP_NOW = "dev.kronis.watchprobe.action.DUMP_NOW"
         const val ACTION_ALERT_DECISION = "dev.kronis.watchprobe.action.ALERT_DECISION"
         const val EXTRA_INFERENCE_ID = "inference_id"
         const val EXTRA_LABEL = "label"
@@ -74,6 +77,7 @@ class CollectorService : Service(), SensorEventListener {
     }
 
     private lateinit var sensorManager: SensorManager
+    private lateinit var logBuffer: TelemetryLogBuffer
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
     private var flushThread: HandlerThread? = null
@@ -88,7 +92,9 @@ class CollectorService : Service(), SensorEventListener {
     @Volatile
     private var isCharging: Boolean = false
     @Volatile
-    private var highPowerRegistered: Boolean = false
+    private var imuBurstActive: Boolean = false
+    @Volatile
+    private var lastImuBurstMs: Long = 0L
     @Volatile
     private var hrActive: Boolean = false
     @Volatile
@@ -100,6 +106,10 @@ class CollectorService : Service(), SensorEventListener {
     private var lastBatterySentPlugged: Int = -1
     @Volatile
     private var lastHrBpm: Double = 0.0
+    @Volatile
+    private var hrBurstValidCount: Int = 0
+    @Volatile
+    private var lastHubSuccessMs: Long = 0L
     @Volatile
     private var lastStepCounterVal: Float = -1f
     @Volatile
@@ -121,7 +131,7 @@ class CollectorService : Service(), SensorEventListener {
     }
 
     private val queueLock = Any()
-    private val eventQueue = ArrayDeque<JSONObject>(1024)
+    private val stagingQueue = ArrayDeque<JSONObject>(256)
     private var trackedAlertId: String? = null
     private var trackedAlertFirstSeenMs: Long = 0L
     private var notifiedAlertId: String? = null
@@ -172,7 +182,8 @@ class CollectorService : Service(), SensorEventListener {
                     localStepsDelta = 0L,
                     gpsMode = currentGpsMode(),
                     syncOk = latestHubReply != null,
-                    hubReply = null
+                    hubReply = null,
+                    broadcastComplications = false
                 )
             }
 
@@ -185,6 +196,22 @@ class CollectorService : Service(), SensorEventListener {
             }
             enqueueEvent(ev)
         }
+    }
+
+    private val imuPeriodicRunnable = object : Runnable {
+        override fun run() {
+            if (isRunning && !isOffBody && !isCharging) {
+                val now = System.currentTimeMillis()
+                if (!imuBurstActive && now - lastImuBurstMs >= IMU_MOTION_COOLDOWN_MS) {
+                    startImuBurst("periodic")
+                }
+            }
+            flushHandler?.postDelayed(this, IMU_PERIODIC_INTERVAL_MS)
+        }
+    }
+
+    private val imuStopRunnable = Runnable {
+        stopImuBurst()
     }
 
     private val hrStartRunnable = object : Runnable {
@@ -202,13 +229,13 @@ class CollectorService : Service(), SensorEventListener {
         stopHeartRateBurst()
     }
 
-    private val flushRunnable = object : Runnable {
+    private val dumpRunnable = object : Runnable {
         override fun run() {
-            val ok = flushPendingEvents()
+            val ok = dumpAndResetLog()
             val nextDelay = when {
-                !ok -> FLUSH_BACKOFF_MS
-                isOffBody || isCharging -> FLUSH_INTERVAL_IDLE_MS
-                else -> FLUSH_INTERVAL_ACTIVE_MS
+                !ok -> DUMP_BACKOFF_MS
+                isOffBody || isCharging -> DUMP_INTERVAL_IDLE_MS
+                else -> DUMP_INTERVAL_ACTIVE_MS
             }
             flushHandler?.postDelayed(this, nextDelay)
         }
@@ -217,6 +244,7 @@ class CollectorService : Service(), SensorEventListener {
     override fun onCreate() {
         super.onCreate()
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        logBuffer = TelemetryLogBuffer(this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         createNotificationChannel()
     }
@@ -226,6 +254,11 @@ class CollectorService : Service(), SensorEventListener {
             stopCollector()
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_DUMP_NOW) {
+            flushHandler?.post { dumpAndResetLog() }
+            return START_STICKY
         }
 
         if (intent?.action == ACTION_ALERT_DECISION) {
@@ -244,7 +277,7 @@ class CollectorService : Service(), SensorEventListener {
                     put("is_negative", !accept)
                 }
                 enqueueEvent(ev)
-                flushHandler?.post { flushPendingEvents() }
+                flushHandler?.post { dumpAndResetLog() }
             }
             return START_STICKY
         }
@@ -264,7 +297,7 @@ class CollectorService : Service(), SensorEventListener {
 
     private fun startCollector() {
         isRunning = true
-        val notification = buildNotification("Streaming telemetry to :11210")
+        val notification = buildNotification("Passive log + 5m sync to :11210")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val hasLoc = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
                 checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -283,7 +316,7 @@ class CollectorService : Service(), SensorEventListener {
         }
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        // Do NOT hold wakeLock continuously; acquire briefly only during Wi-Fi flushes.
+        // Do NOT hold wakeLock continuously; acquire briefly only during periodic log dumps.
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kronis:collector").apply {
             setReferenceCounted(false)
         }
@@ -297,25 +330,29 @@ class CollectorService : Service(), SensorEventListener {
         flushThread = HandlerThread("kronis-flush").also { it.start() }
         flushHandler = Handler(flushThread!!.looper)
 
-        registerLowPowerSensors()
+        registerPassiveSensors()
         updateHighPowerSensorState()
         registerSystemReceivers()
 
-        flushHandler?.postDelayed(flushRunnable, 3_000L)
+        flushHandler?.postDelayed(dumpRunnable, 3_000L)
         flushHandler?.postDelayed(hrStartRunnable, 2_000L)
-        Log.i(TAG, "Low-power collector started (activeSensors=$activeSensorsCount, charging=$isCharging)")
+        flushHandler?.postDelayed(imuPeriodicRunnable, IMU_PERIODIC_INTERVAL_MS)
+        Log.i(TAG, "Passive collector started (passiveTriggers=$activeSensorsCount, charging=$isCharging)")
     }
 
     private fun stopCollector() {
         if (!isRunning) return
         isRunning = false
 
-        flushHandler?.removeCallbacks(flushRunnable)
+        flushHandler?.removeCallbacks(dumpRunnable)
         flushHandler?.removeCallbacks(hrStartRunnable)
         flushHandler?.removeCallbacks(hrStopRunnable)
+        flushHandler?.removeCallbacks(imuPeriodicRunnable)
+        flushHandler?.removeCallbacks(imuStopRunnable)
         stopWatchGpsFallback()
+        stopImuBurst()
         stopHeartRateBurst()
-        flushPendingEvents()
+        dumpAndResetLog()
 
         try {
             sensorManager.unregisterListener(this)
@@ -361,13 +398,12 @@ class CollectorService : Service(), SensorEventListener {
         Log.i(TAG, "Collector stopped")
     }
 
-    private fun registerLowPowerSensors() {
+    private fun registerPassiveSensors() {
         val handler = sensorHandler ?: return
         activeSensorsCount = 0
 
         registerSensor(Sensor.TYPE_STEP_COUNTER, SensorManager.SENSOR_DELAY_NORMAL, SENSOR_FIFO_LOW_US)
         registerSensor(Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT, SensorManager.SENSOR_DELAY_NORMAL, 0)
-        registerSensor(TYPE_WRIST_TILT_GESTURE, SensorManager.SENSOR_DELAY_NORMAL, SENSOR_FIFO_LOW_US)
 
         sigMotionSensor = sensorManager.getDefaultSensor(TYPE_SIGNIFICANT_MOTION)
         sigMotionSensor?.let { sensor ->
@@ -385,6 +421,12 @@ class CollectorService : Service(), SensorEventListener {
                         }
                         enqueueEvent(ev)
                     }
+                    val now = System.currentTimeMillis()
+                    if (isRunning && !isOffBody && !isCharging &&
+                        !imuBurstActive && (now - lastImuBurstMs >= IMU_MOTION_COOLDOWN_MS)
+                    ) {
+                        sensorHandler?.post { startImuBurst("significant_motion") }
+                    }
                     if (isRunning) {
                         sensorManager.requestTriggerSensor(this, sensor)
                     }
@@ -396,33 +438,55 @@ class CollectorService : Service(), SensorEventListener {
             }
         }
 
-        Log.d(TAG, "Registered low-power sensors on ${handler.looper.thread.name}")
+        Log.d(TAG, "Registered passive sensors on ${handler.looper.thread.name}")
     }
 
     private fun updateHighPowerSensorState() {
         val shouldRun = isRunning && !isOffBody && !isCharging
-        if (shouldRun && !highPowerRegistered) {
-            highPowerRegistered = true
-            // 10 Hz Accel, 10 Hz Gyro, 2 Hz GameRotationVector batched in Sensor Hub FIFO for 15s
-            registerSensor(Sensor.TYPE_ACCELEROMETER, 100_000, SENSOR_FIFO_IMU_US)
-            registerSensor(Sensor.TYPE_GYROSCOPE, 100_000, SENSOR_FIFO_IMU_US)
-            registerSensor(Sensor.TYPE_GAME_ROTATION_VECTOR, 500_000, SENSOR_FIFO_IMU_US)
-            startHeartRateBurst()
-            Log.i(TAG, "On-body IMU resumed (FIFO=15s, 10Hz)")
-        } else if (!shouldRun && highPowerRegistered) {
-            highPowerRegistered = false
-            unregisterSensorType(Sensor.TYPE_ACCELEROMETER)
-            unregisterSensorType(Sensor.TYPE_GYROSCOPE)
-            unregisterSensorType(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        if (shouldRun) {
+            val now = System.currentTimeMillis()
+            if (!imuBurstActive && now - lastImuBurstMs >= IMU_MOTION_COOLDOWN_MS) {
+                startImuBurst("state_active")
+            }
+            if (!hrActive && now > 0L) {
+                startHeartRateBurst()
+            }
+        } else {
+            stopImuBurst()
             stopHeartRateBurst()
-            Log.i(TAG, "Off-body/charging detected; paused IMU & HR sensors for battery")
+            flushStagingToDiskLog()
+            Log.i(TAG, "Off-body/charging detected; paused burst IMU & HR probes")
         }
+    }
+
+    private fun startImuBurst(reason: String) {
+        if (!isRunning || isOffBody || isCharging || imuBurstActive) return
+        val handler = sensorHandler ?: return
+        imuBurstActive = true
+        lastImuBurstMs = System.currentTimeMillis()
+        // Sample 12.5 Hz Accel + Gyro strictly in short 10s hardware-batched bursts
+        registerSensor(Sensor.TYPE_ACCELEROMETER, 80_000, SENSOR_FIFO_IMU_US)
+        registerSensor(Sensor.TYPE_GYROSCOPE, 80_000, SENSOR_FIFO_IMU_US)
+        flushHandler?.removeCallbacks(imuStopRunnable)
+        flushHandler?.postDelayed(imuStopRunnable, IMU_BURST_WINDOW_MS)
+        Log.i(TAG, "Started 10s batched IMU burst ($reason) on ${handler.looper.thread.name}")
+    }
+
+    private fun stopImuBurst() {
+        flushHandler?.removeCallbacks(imuStopRunnable)
+        if (!imuBurstActive) return
+        imuBurstActive = false
+        unregisterSensorType(Sensor.TYPE_ACCELEROMETER)
+        unregisterSensorType(Sensor.TYPE_GYROSCOPE)
+        flushStagingToDiskLog()
+        Log.d(TAG, "Stopped IMU burst; events appended to local log (${logBuffer.sizeBytes()} B)")
     }
 
     private fun startHeartRateBurst() {
         if (!isRunning || isOffBody || isCharging || hrActive) return
         val handler = sensorHandler ?: return
         val hrSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE) ?: return
+        hrBurstValidCount = 0
         if (sensorManager.registerListener(this, hrSensor, SensorManager.SENSOR_DELAY_NORMAL, 0, handler)) {
             hrActive = true
             flushHandler?.removeCallbacks(hrStopRunnable)
@@ -484,12 +548,10 @@ class CollectorService : Service(), SensorEventListener {
         val kind = when (event.sensor.type) {
             Sensor.TYPE_ACCELEROMETER -> "accel"
             Sensor.TYPE_GYROSCOPE -> "gyro"
-            Sensor.TYPE_GAME_ROTATION_VECTOR -> "rot"
             Sensor.TYPE_HEART_RATE -> "heart_rate"
             Sensor.TYPE_STEP_COUNTER -> "steps"
             Sensor.TYPE_STEP_DETECTOR -> "step"
             Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT -> "offbody"
-            TYPE_WRIST_TILT_GESTURE -> "wrist_tilt"
             else -> return
         }
 
@@ -509,6 +571,7 @@ class CollectorService : Service(), SensorEventListener {
             val hr = event.values[0].toDouble()
             if (hr > 0.0) {
                 lastHrBpm = hr
+                hrBurstValidCount += 1
                 WatchFaceState.updateFromCollector(
                     context = this,
                     hrBpm = hr,
@@ -516,8 +579,13 @@ class CollectorService : Service(), SensorEventListener {
                     localStepsDelta = 0L,
                     gpsMode = currentGpsMode(),
                     syncOk = latestHubReply != null,
-                    hubReply = null
+                    hubReply = null,
+                    broadcastComplications = false
                 )
+                // Early-exit PPG LED once 2 valid samples lock to conserve battery
+                if (hrActive && hrBurstValidCount >= 2) {
+                    stopHeartRateBurst()
+                }
             }
         } else if (kind == "steps" && event.values.isNotEmpty()) {
             val total = event.values[0]
@@ -547,36 +615,69 @@ class CollectorService : Service(), SensorEventListener {
     }
 
     private fun enqueueEvent(obj: JSONObject) {
+        var chunkToFlush: List<JSONObject>? = null
         synchronized(queueLock) {
-            while (eventQueue.size >= MAX_EVENTS) {
-                eventQueue.removeFirst()
+            stagingQueue.addLast(obj)
+            if (stagingQueue.size >= STAGING_FLUSH_THRESHOLD) {
+                chunkToFlush = drainStagingLocked()
             }
-            eventQueue.addLast(obj)
+        }
+        chunkToFlush?.let { logBuffer.appendEvents(it) }
+    }
+
+    private fun drainStagingLocked(): List<JSONObject> {
+        if (stagingQueue.isEmpty()) return emptyList()
+        val list = ArrayList<JSONObject>(stagingQueue.size)
+        while (stagingQueue.isNotEmpty()) {
+            list.add(stagingQueue.removeFirst())
+        }
+        return list
+    }
+
+    private fun flushStagingToDiskLog() {
+        val chunk = synchronized(queueLock) { drainStagingLocked() }
+        if (chunk.isNotEmpty()) {
+            logBuffer.appendEvents(chunk)
         }
     }
 
-    private fun flushPendingEvents(): Boolean {
+    private fun dumpAndResetLog(): Boolean {
+        flushStagingToDiskLog()
         val config = HubConfig.load(this)
         var latestAlert: JSONObject? = null
         var anyOk = false
         try {
-            wakeLock?.acquire(5_000L)
+            wakeLock?.acquire(6_000L)
         } catch (_: Exception) {
         }
         try {
             while (true) {
-                val batch = ArrayList<JSONObject>(MAX_BATCH_SIZE)
-                synchronized(queueLock) {
-                    while (batch.size < MAX_BATCH_SIZE && eventQueue.isNotEmpty()) {
-                        batch.add(eventQueue.removeFirst())
+                val slice = logBuffer.readHeadBatch(MAX_BATCH_SIZE)
+                if (slice.linesRead == 0 || slice.events.isEmpty()) {
+                    if (slice.linesRead > 0) {
+                        logBuffer.consumeHeadLines(slice.linesRead)
                     }
+                    val now = System.currentTimeMillis()
+                    if (!anyOk && (now - lastHubSuccessMs) >= DUMP_INTERVAL_ACTIVE_MS) {
+                        val ping = JSONObject().apply {
+                            put("ts_ms", now)
+                            put("kind", "watchface_ping")
+                            put("value", 1.0)
+                        }
+                        val pingAck = HubSender.sendEventsWithAck(config, listOf(ping))
+                        if (pingAck.ok) {
+                            anyOk = true
+                            latestAlert = pingAck.alertJson
+                        } else {
+                            return false
+                        }
+                    }
+                    break
                 }
-                if (batch.isEmpty()) break
 
-                val ack = HubSender.sendEventsWithAck(config, batch)
+                val ack = HubSender.sendEventsWithAck(config, slice.events)
                 if (!ack.ok) {
-                    requeueFront(batch)
-                    Log.w(TAG, "Flush failed; requeued ${batch.size} events (queue=${queueSize()})")
+                    Log.w(TAG, "Log dump failed; keeping ${logBuffer.sizeBytes()} B on disk")
                     WatchFaceState.updateFromCollector(
                         context = this,
                         hrBpm = lastHrBpm.takeIf { it > 0.0 },
@@ -584,15 +685,18 @@ class CollectorService : Service(), SensorEventListener {
                         localStepsDelta = pendingStepsDelta,
                         gpsMode = currentGpsMode(),
                         syncOk = false,
-                        hubReply = null
+                        hubReply = null,
+                        broadcastComplications = false
                     )
                     pendingStepsDelta = 0L
                     return false
                 }
+                logBuffer.consumeHeadLines(slice.linesRead)
                 anyOk = true
                 latestAlert = ack.alertJson
             }
             if (anyOk) {
+                lastHubSuccessMs = System.currentTimeMillis()
                 latestHubReply = latestAlert
                 updateWatchGpsPolicy(latestAlert)
                 handleHubAlert(latestAlert)
@@ -603,9 +707,11 @@ class CollectorService : Service(), SensorEventListener {
                     localStepsDelta = pendingStepsDelta,
                     gpsMode = currentGpsMode(),
                     syncOk = true,
-                    hubReply = latestAlert
+                    hubReply = latestAlert,
+                    broadcastComplications = true
                 )
                 pendingStepsDelta = 0L
+                Log.i(TAG, "Log dumped & reset (remaining=${logBuffer.sizeBytes()} B)")
             }
             return true
         } finally {
@@ -788,22 +894,6 @@ class CollectorService : Service(), SensorEventListener {
                 vib?.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
             }
         } catch (_: Exception) {
-        }
-    }
-
-    private fun requeueFront(batch: List<JSONObject>) {
-        synchronized(queueLock) {
-            for (i in batch.size - 1 downTo 0) {
-                if (eventQueue.size < MAX_EVENTS) {
-                    eventQueue.addFirst(batch[i])
-                }
-            }
-        }
-    }
-
-    private fun queueSize(): Int {
-        synchronized(queueLock) {
-            return eventQueue.size
         }
     }
 

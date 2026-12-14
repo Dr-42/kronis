@@ -78,7 +78,7 @@ impl DecisionScorer {
     pub fn new(model_version: impl Into<String>) -> Self {
         Self {
             model_version: model_version.into(),
-            penalty_step: 0.25,
+            penalty_step: 0.35,
             wrong_label_counts: HashMap::new(),
         }
     }
@@ -105,7 +105,11 @@ impl DecisionScorer {
             .get(&(candidate.label.clone(), context_tag.to_string()))
             .copied()
             .unwrap_or(0);
-        let penalty = (count as f32) * self.penalty_step;
+        let penalty = if count >= 2 {
+            1.0
+        } else {
+            (count as f32) * self.penalty_step
+        };
         let calibrated = (candidate.confidence - penalty).clamp(0.0, 1.0);
         let band = classify_band(calibrated);
         let mut evidence = if candidate.evidence.is_empty() {
@@ -206,7 +210,7 @@ mod tests {
 
         let after_one = scorer.score_candidate(&candidate, "cytology_lab");
         assert_eq!(after_one.band, InferenceBand::Propose);
-        assert!((after_one.confidence - 0.69).abs() < 1e-5);
+        assert!((after_one.confidence - 0.59).abs() < 1e-5);
 
         let db = KronisDb::open_in_memory().expect("open db");
         let node_id = persist_feedback_to_db(&db, "dr42", "private", None, &fb).expect("persist");

@@ -107,6 +107,27 @@
           :activityTypes="activityTypes"
         />
 
+        <div v-if="quickTopTypes.length > 0" class="card quick-switch-card">
+          <div class="quick-head">
+            <span class="section-label" style="margin: 0">Frequent Tasks</span>
+            <span class="quick-hint">1-tap switch</span>
+          </div>
+          <div class="quick-pills">
+            <button
+              v-for="t in quickTopTypes"
+              :key="t.name"
+              type="button"
+              class="quick-pill"
+              :class="{ active: activeBlock?.payload.activity_type === t.name }"
+              :disabled="busy"
+              @click="handleSwitchBlock({ activityType: t.name, title: '' })"
+            >
+              <span class="qp-dot" :style="{ backgroundColor: t.color_hex }"></span>
+              <span>{{ t.label }}</span>
+            </button>
+          </div>
+        </div>
+
         <semi-clock
           :blocks="blocks"
           :activeBlock="activeBlock"
@@ -245,6 +266,9 @@ export default defineComponent({
     },
     windowDayLabel(): string {
       return formatDayShort(this.windowStartMs);
+    },
+    quickTopTypes(): ActivityTypeDto[] {
+      return this.activityTypes.slice(0, 8);
     },
   },
   methods: {
@@ -567,5 +591,60 @@ export default defineComponent({
   .home-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.quick-switch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.quick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.quick-hint {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.quick-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.quick-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.32rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-2);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+
+.quick-pill:hover:not(:disabled) {
+  border-color: var(--text-2);
+  color: var(--text);
+}
+
+.quick-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--accent-text);
+}
+
+.qp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 </style>

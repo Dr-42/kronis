@@ -43,6 +43,10 @@ object WatchFaceState {
     private val syncExecutor = Executors.newSingleThreadExecutor()
     @Volatile
     private var lastHubPullAttemptMs: Long = 0L
+    @Volatile
+    private var lastComplicationPushMs: Long = 0L
+    @Volatile
+    private var lastPushedStateKey: String = ""
 
     fun load(context: Context): WatchFaceSnapshot {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -132,11 +136,10 @@ object WatchFaceState {
         val current = load(appCtx)
         val now = System.currentTimeMillis()
         val isStale = current.updatedAtMs == 0L ||
-            (now - current.updatedAtMs) > 45_000L ||
-            current.arcSpans.isEmpty() ||
-            current.hrBpm <= 0.0
+            (now - current.updatedAtMs) > 180_000L ||
+            current.arcSpans.isEmpty()
 
-        if (!isStale || (now - lastHubPullAttemptMs) < 12_000L) {
+        if (!isStale || (now - lastHubPullAttemptMs) < 60_000L) {
             onReady(current)
             return
         }
@@ -253,6 +256,24 @@ object WatchFaceState {
             .apply()
 
         if (!broadcastComplications) return
+
+        val nowPush = System.currentTimeMillis()
+        val pushKey = buildString {
+            append(nextJson.optString("active_title"))
+            append('|')
+            append(nextJson.optString("pending_alert_title"))
+            append('|')
+            append(nextJson.optLong("daily_steps") / 50L)
+            append('|')
+            append(nextJson.optDouble("hr_bpm").toInt())
+            append('|')
+            append(nextJson.optJSONArray("arc_spans")?.length() ?: 0)
+        }
+        if (pushKey == lastPushedStateKey && (nowPush - lastComplicationPushMs) < 300_000L) {
+            return
+        }
+        lastPushedStateKey = pushKey
+        lastComplicationPushMs = nowPush
 
         context.sendBroadcast(
             Intent(ACTION_WATCHFACE_UPDATE).setPackage(context.packageName)

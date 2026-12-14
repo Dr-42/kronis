@@ -45,6 +45,12 @@ PlasmoidItem {
     property string elapsedText: "00h 00m 00s"
     property string compactTimerText: "00:00"
     property double clockOffsetMs: 0
+    property bool requestInFlight: false
+    property double lastRequestAtMs: 0
+
+    onArcBlocksChanged: if (typeof arcCanvas !== "undefined") arcCanvas.requestPaint()
+    onGraphDaysChanged: if (typeof graphTrendCanvas !== "undefined") graphTrendCanvas.requestPaint()
+    onExpandedChanged: if (expanded) root.fetchStatus()
 
     function formatDuration(ms) {
         if (ms < 0 || isNaN(ms)) return "00h 00m 00s";
@@ -147,10 +153,18 @@ PlasmoidItem {
     }
 
     function requestApi(method, pathAndQuery) {
+        var nowMs = Date.now();
+        if (method === "GET" && requestInFlight && (nowMs - lastRequestAtMs) < 3500) {
+            return;
+        }
+        requestInFlight = true;
+        lastRequestAtMs = nowMs;
         var xhr = new XMLHttpRequest();
+        xhr.timeout = 2500;
         xhr.open(method, apiBase + pathAndQuery);
         xhr.onreadystatechange = function() {
             if (xhr.readyState === XMLHttpRequest.DONE) {
+                requestInFlight = false;
                 if (xhr.status === 200) {
                     try {
                         var parsed = JSON.parse(xhr.responseText);
@@ -163,11 +177,17 @@ PlasmoidItem {
                 }
             }
         };
+        xhr.ontimeout = function() {
+            requestInFlight = false;
+        };
+        xhr.onerror = function() {
+            requestInFlight = false;
+        };
         xhr.send();
     }
 
     function fetchStatus() {
-        requestApi("GET", "/status");
+        requestApi("GET", "/status?t=" + Date.now());
     }
 
     function switchBlock(label) {

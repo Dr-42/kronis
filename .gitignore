@@ -14,6 +14,7 @@ apps/*/src-tauri/gen/schemas/
 android/.gradle
 android/build
 android/watch-probe/build
+android/kronis-watchface/build
 android/local.properties
 *.apk
 *.aab
