@@ -19,6 +19,13 @@ const CLUSTER_NODE_PREFIX: &str = "cluster:phys:";
 
 /// Fixed physical feature weights so centroids remain comparable across batches, days, and devices.
 pub fn normalize_physical_vector(f: &FeatureVector) -> Vec<f64> {
+    // Windows built without accelerometer telemetry (e.g., HR/steps/app-only batches) have
+    // accel_mag_mean == 0.0; keep dim[0] neutral (0.0) instead of collapsing them to -3.0.
+    let accel_norm = if f.accel_mag_mean > 0.5 {
+        ((f.accel_mag_mean - 9.81) / 2.0).clamp(-3.0, 4.0)
+    } else {
+        0.0
+    };
     let hr_norm = if f.hr_mean > 0.0 {
         ((f.hr_mean - 68.0) / 25.0).clamp(-2.0, 4.0)
     } else {
@@ -30,7 +37,7 @@ pub fn normalize_physical_vector(f: &FeatureVector) -> Vec<f64> {
         0.0
     };
     vec![
-        ((f.accel_mag_mean - 9.81) / 2.0).clamp(-3.0, 4.0),
+        accel_norm,
         (f.accel_mag_std / 0.55).clamp(0.0, 5.0),
         (f.gyro_mag_mean / 0.25).clamp(0.0, 5.0),
         (f.gyro_mag_std / 0.15).clamp(0.0, 4.0),
@@ -430,6 +437,12 @@ pub fn evaluate_pattern_snapshot(
         .get(&cluster_match.cluster_id)
         .cloned()
         .unwrap_or_default();
+    let cluster_distinct_labels = cluster_scores.len();
+    let cluster_is_catchall = cluster_distinct_labels >= 5
+        || clusters
+            .iter()
+            .find(|c| c.cluster_id == cluster_match.cluster_id)
+            .is_some_and(|c| c.centroid.first().copied().unwrap_or(0.0) <= -2.5 && c.sample_windows > 500);
 
     let mut candidate_map: HashMap<String, PatternMatchCandidate> = HashMap::new();
     for cs in &cluster_scores {
@@ -439,9 +452,12 @@ pub fn evaluate_pattern_snapshot(
         let key = cs.label.to_ascii_lowercase();
         let circ_bonus = (*circadian_hits.get(&key).unwrap_or(&0) as f32).min(5.0) * 0.03;
         let zone_bonus = (*zone_label_hits.get(&key).unwrap_or(&0) as f32).min(4.0) * 0.04;
-        // A single catch-all sedentary cluster (total_clusters <= 1 or pmi <= 0.03) has near-zero
-        // discriminative power across activities; keep its prior low so it cannot trigger fake switches.
-        let discriminative = clusters.len() > 1 && cs.score > 0.03;
+        // Catch-all sedentary / legacy missing-IMU clusters (many distinct labels, low PMI) must
+        // stay weakly calibrated so they cannot emit confident false-switch priors into Laya.
+        let discriminative = clusters.len() > 1
+            && !cluster_is_catchall
+            && cs.score > 0.12
+            && cs.cooccurrence_count >= 2;
         let base_conf = if discriminative {
             (0.38
                 + (cs.p_label_given_cluster as f32) * 0.42
@@ -450,11 +466,11 @@ pub fn evaluate_pattern_snapshot(
                 + zone_bonus)
                 .clamp(0.20, 0.96)
         } else {
-            (0.24
-                + (cs.p_label_given_cluster as f32) * 0.14
-                + circ_bonus * 0.5
-                + zone_bonus * 0.5)
-                .clamp(0.20, 0.44)
+            (0.20
+                + (cs.p_label_given_cluster as f32) * 0.10
+                + circ_bonus * 0.4
+                + zone_bonus * 0.4)
+                .clamp(0.18, 0.34)
         };
 
         let mut evidence = vec![

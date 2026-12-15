@@ -207,6 +207,23 @@ pub extern "system" fn Java_org_dr42_kronis_KronisDaemonService_nativeStartDaemo
     1
 }
 
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_dr42_kronis_KronisDaemonService_nativeSetPowerState(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    screen_on: jni::sys::jboolean,
+    wifi_connected: jni::sys::jboolean,
+) {
+    let was_screen = crate::live::set_android_power_state(screen_on != 0, wifi_connected != 0);
+    if !was_screen
+        && screen_on != 0
+        && let Some(core) = SHARED_CORE.get()
+    {
+        core.live.wake_notify.notify_one();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

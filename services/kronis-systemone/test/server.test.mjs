@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildLayaInputs, selectDistinctChoices, toKronisResponse } from '../src/decision.mjs';
 
-test('selectDistinctChoices deduplicates, removes rejected labels, and caps at 15', () => {
+test('selectDistinctChoices removes active/rejected labels, prioritizes used/context options, and caps at 8', () => {
   const many = Array.from({ length: 40 }, (_, i) => ({
     label: `task_${i}`,
     context_group: 'misc',
+    usage_count: i === 5 ? 4 : 0,
   }));
   const picked = selectDistinctChoices({
     state: {
@@ -16,17 +17,23 @@ test('selectDistinctChoices deduplicates, removes rejected labels, and caps at 1
         { label: 'coding', prior_score: 0.7, support_count: 3 },
       ],
     },
-    choices: [{ label: 'coding', context_group: 'dev' }, { label: 'CODING' }, ...many],
+    choices: [
+      { label: 'coding', context_group: 'dev' },
+      { label: 'CODING' },
+      { label: 'study.pathology', context_group: 'study' },
+      ...many,
+    ],
   });
 
-  assert.ok(picked.length <= 15);
+  assert.ok(picked.length <= 8);
   assert.ok(!picked.some((p) => p.label.toLowerCase() === 'coding'));
   assert.ok(!picked.some((p) => p.label.toLowerCase() === 'task_0'));
+  assert.ok(!picked.some((p) => p.label.toLowerCase() === 'task_2'));
   assert.equal(picked[0].label, 'study.pathology');
-  assert.equal(picked[1].label, 'task_2');
+  assert.equal(picked[1].label, 'task_5');
 });
 
-test('buildLayaInputs and toKronisResponse map SystemOne probabilities cleanly', () => {
+test('buildLayaInputs builds clean observable state and maps stay vs switch responses', () => {
   const prepared = buildLayaInputs({
     state: {
       cluster_id: 'cluster-phys-0001',
@@ -49,8 +56,11 @@ test('buildLayaInputs and toKronisResponse map SystemOne probabilities cleanly',
   });
 
   assert.ok(prepared);
-  assert.equal(prepared.compactState.app, 'screen_off_or_absent');
+  assert.equal(typeof prepared.compactState, 'string');
+  assert.ok(prepared.compactState.includes('cytology_lab'));
+  assert.ok(!prepared.compactState.includes('coding'));
   assert.equal(prepared.questions.activity.type, 'choice');
+  assert.ok('continue_current' in prepared.questions.activity.criteria);
   assert.equal(prepared.questions.switch_warranted.type, 'noul');
 
   const mapped = toKronisResponse({
@@ -60,7 +70,7 @@ test('buildLayaInputs and toKronisResponse map SystemOne probabilities cleanly',
       activity: {
         type: 'choice',
         choice: 'clinical.microscopy',
-        probabilities: { 'clinical.microscopy': 0.93, coding: 0.07 },
+        probabilities: { 'clinical.microscopy': 0.93, continue_current: 0.07 },
         answer_confidence: 0.93,
       },
       switch_warranted: {
@@ -75,4 +85,26 @@ test('buildLayaInputs and toKronisResponse map SystemOne probabilities cleanly',
   assert.equal(mapped.confidence, 0.93);
   assert.equal(mapped.scores[0].label, 'clinical.microscopy');
   assert.ok(mapped.evidence.includes('laya:p=0.93'));
+
+  const stayed = toKronisResponse({
+    model: 'laya-onnx',
+    usage: { input_tokens: 140, output_tokens: 2 },
+    answers: {
+      activity: {
+        type: 'choice',
+        choice: 'continue_current',
+        probabilities: { continue_current: 0.72, 'break.rest': 0.28 },
+        answer_confidence: 0.72,
+      },
+      switch_warranted: {
+        type: 'noul',
+        noul: 0.65,
+        answer_confidence: 0.65,
+      },
+    },
+  });
+
+  assert.equal(stayed.choice, 'unknown');
+  assert.equal(stayed.confidence, 0.0);
+  assert.ok(stayed.evidence.includes('laya:stay'));
 });

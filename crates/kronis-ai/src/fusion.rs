@@ -156,14 +156,19 @@ pub fn fuse_evidence(features: &FeatureVector, ctx: &ContextSignals) -> Vec<Fusi
         });
     }
 
-    // 4. typing_like + genuine IDE -> coding
-    if pattern == MotionPattern::TypingLike && is_ide_app(ctx.active_app.as_deref()) {
+    // 4. typing_like or active IDE focus -> coding
+    if is_ide_app(ctx.active_app.as_deref()) && !features.digital_absent {
         let app_name = ctx.active_app.as_deref().unwrap_or("ide");
+        let (conf, motion_tag) = if pattern == MotionPattern::TypingLike {
+            (0.91, "motion:typing_like".to_string())
+        } else {
+            (0.78, format!("motion:{pattern:?}").to_ascii_lowercase())
+        };
         candidates.push(FusionCandidate {
             label: "coding".to_string(),
-            confidence: 0.91,
+            confidence: conf,
             evidence: vec![
-                "motion:typing_like".to_string(),
+                motion_tag,
                 format!("app:{app_name}"),
                 format!("screen_on:{:.2}", features.screen_on_ratio),
             ],

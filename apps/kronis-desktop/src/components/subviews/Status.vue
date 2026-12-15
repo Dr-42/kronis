@@ -138,7 +138,9 @@ export default defineComponent({
   },
   mounted() {
     this.intervalId = window.setInterval(() => {
-      this.nowMs = Date.now();
+      if (!document.hidden) {
+        this.nowMs = Date.now();
+      }
     }, 1000);
   },
   beforeUnmount() {

@@ -57,6 +57,16 @@ impl KronisDb {
         Ok(None)
     }
 
+    /// Finds the TimeBlock enclosing `ts_ms` (`start_ms <= ts_ms` and open or ending after `ts_ms`).
+    pub fn find_timeblock_at(&self, space: &str, ts_ms: i64) -> Result<Option<TimeBlockRecord>> {
+        let mut enclosing = self.query_timeblocks_overlapping(ts_ms, ts_ms.saturating_add(1), space)?;
+        enclosing.retain(|b| {
+            b.payload.start_ms <= ts_ms
+                && b.payload.end_ms.is_none_or(|end_ms| ts_ms < end_ms)
+        });
+        Ok(enclosing.into_iter().max_by_key(|b| b.payload.start_ms))
+    }
+
     /// Coalesces into the currently active TimeBlock if `activity_type` is unchanged;
     /// otherwise closes the active block at `ts_ms` and starts a new contiguous block.
     #[allow(clippy::too_many_arguments)]
@@ -536,7 +546,7 @@ impl KronisDb {
                     node.payload = serde_json::to_value(&p)?;
                     self.upsert_node(&node)?;
 
-                    if orig_end.is_none() || orig_end.is_some_and(|e| e > end_ms) {
+                    if orig_end.is_some_and(|e| e > end_ms) {
                         let tail_payload = TimeBlockPayload {
                             start_ms: end_ms,
                             end_ms: orig_end,
@@ -845,15 +855,50 @@ mod tests {
         let all = db
             .query_timeblocks_overlapping(t0, sleep_end + 1_000_000, "private")
             .expect("query");
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
         assert_eq!(all[0].payload.activity_type, "break.rest");
         assert_eq!(all[0].payload.end_ms, Some(sleep_start));
         assert_eq!(all[1].payload.activity_type, "sleep");
         assert_eq!(all[1].payload.start_ms, sleep_start);
         assert_eq!(all[1].payload.end_ms, Some(sleep_end));
-        assert_eq!(all[2].payload.activity_type, "break.rest");
-        assert_eq!(all[2].payload.start_ms, sleep_end);
-        assert!(all[2].payload.end_ms.is_none());
+    }
+
+    #[test]
+    fn fragmented_sleep_does_not_clone_pre_sleep_rest_across_wake_gaps() {
+        let db = KronisDb::open_in_memory().expect("open");
+        let t0 = 1_797_332_710_000i64;
+        db.start_or_switch_timeblock(
+            "dr42",
+            "private",
+            t0,
+            "break.rest",
+            "Rest",
+            "inference_accepted",
+            vec!["accepted_inference:01a27960".into()],
+        )
+        .expect("rest");
+
+        let s1_start = t0 + 2_000_000;
+        let s1_end = s1_start + 4_320_000;
+        let s2_start = s1_end + 6_000_000;
+        let s2_end = s2_start + 1_860_000;
+
+        assert!(db
+            .upsert_sleep_session_block("dr42", "private", s1_start, s1_end, "Sleep", "hc")
+            .expect("s1"));
+        assert!(db
+            .upsert_sleep_session_block("dr42", "private", s2_start, s2_end, "Sleep", "hc")
+            .expect("s2"));
+
+        let all = db
+            .query_timeblocks_overlapping(t0, s2_end + 1_000_000, "private")
+            .expect("query");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].payload.activity_type, "break.rest");
+        assert_eq!(all[0].payload.end_ms, Some(s1_start));
+        assert_eq!(all[1].payload.activity_type, "sleep");
+        assert_eq!(all[2].payload.activity_type, "sleep");
+        assert!(db.active_timeblock("private").expect("active").is_none());
     }
 
     #[test]

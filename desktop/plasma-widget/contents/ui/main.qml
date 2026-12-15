@@ -47,6 +47,10 @@ PlasmoidItem {
     property double clockOffsetMs: 0
     property bool requestInFlight: false
     property double lastRequestAtMs: 0
+    property string ipcToken: ""
+    property bool daemonBusy: false
+    property string daemonNotice: ""
+    property double lastTokenFetchAtMs: 0
 
     onArcBlocksChanged: if (typeof arcCanvas !== "undefined") arcCanvas.requestPaint()
     onGraphDaysChanged: if (typeof graphTrendCanvas !== "undefined") graphTrendCanvas.requestPaint()
@@ -153,6 +157,10 @@ PlasmoidItem {
     }
 
     function requestApi(method, pathAndQuery) {
+        if (!root.ipcToken || root.ipcToken.length < 16) {
+            root.readIpcToken();
+            return;
+        }
         var nowMs = Date.now();
         if (method === "GET" && requestInFlight && (nowMs - lastRequestAtMs) < 3500) {
             return;
@@ -162,16 +170,23 @@ PlasmoidItem {
         var xhr = new XMLHttpRequest();
         xhr.timeout = 2500;
         xhr.open(method, apiBase + pathAndQuery);
+        xhr.setRequestHeader("Authorization", "Bearer " + root.ipcToken);
         xhr.onreadystatechange = function() {
             if (xhr.readyState === XMLHttpRequest.DONE) {
                 requestInFlight = false;
                 if (xhr.status === 200) {
                     try {
                         var parsed = JSON.parse(xhr.responseText);
+                        daemonBusy = false;
+                        daemonNotice = "";
                         applyState(parsed);
                     } catch (e) {
                         isOnline = false;
                     }
+                } else if (xhr.status === 401 || xhr.status === 403) {
+                    root.ipcToken = "";
+                    root.readIpcToken();
+                    isOnline = false;
                 } else {
                     isOnline = false;
                 }
@@ -182,12 +197,26 @@ PlasmoidItem {
         };
         xhr.onerror = function() {
             requestInFlight = false;
+            isOnline = false;
         };
         xhr.send();
     }
 
+    function readIpcToken() {
+        var nowMs = Date.now();
+        if (nowMs - lastTokenFetchAtMs < 800) {
+            return;
+        }
+        lastTokenFetchAtMs = nowMs;
+        execLauncher.readToken();
+    }
+
     function fetchStatus() {
         requestApi("GET", "/status?t=" + Date.now());
+    }
+
+    function triggerAiPass() {
+        requestApi("POST", "/ai-pass?t=" + Date.now());
     }
 
     function switchBlock(label) {
@@ -198,18 +227,59 @@ PlasmoidItem {
         requestApi("POST", "/resolve?id=" + encodeURIComponent(id) + "&accept=" + (accept ? "true" : "false"));
     }
 
+    Component.onCompleted: {
+        root.readIpcToken();
+    }
+
+    Timer {
+        id: tokenRetryTimer
+        interval: 750
+        running: false
+        repeat: true
+        property int attempts: 0
+        onTriggered: {
+            attempts += 1;
+            root.readIpcToken();
+            if (root.isOnline || attempts >= 8) {
+                attempts = 0;
+                stop();
+                if (!root.isOnline) {
+                    root.daemonBusy = false;
+                    root.daemonNotice = "Daemon not reachable on :11214";
+                }
+            }
+        }
+    }
+
     Plasma5Support.DataSource {
         id: execLauncher
         engine: "executable"
         connectedSources: []
         onNewData: function(sourceName, data) {
+            var out = (data && data["stdout"]) ? String(data["stdout"]).trim() : "";
+            if (sourceName.indexOf("KRONIS_READ_TOKEN") !== -1) {
+                if (out.length >= 16) {
+                    root.ipcToken = out;
+                    root.fetchStatus();
+                } else {
+                    root.isOnline = false;
+                }
+            } else if (sourceName.indexOf("KRONIS_START_DAEMON") !== -1) {
+                tokenRetryTimer.attempts = 0;
+                tokenRetryTimer.restart();
+            }
             disconnectSource(sourceName);
         }
+        function readToken() {
+            connectSource("sh -c '# KRONIS_READ_TOKEN ts=" + Date.now() + "\ncat \"${XDG_DATA_HOME:-$HOME/.local/share}/org.dr42.kronis/local_ipc.token\" 2>/dev/null || true'");
+        }
         function launchApp() {
-            connectSource("sh -c 'systemctl --user start kronis-daemon.service >/dev/null 2>&1 || true; nohup ~/.local/bin/kronis >/dev/null 2>&1 &'");
+            connectSource("sh -c '# KRONIS_LAUNCH_APP ts=" + Date.now() + "\nsystemctl --user start kronis-daemon.service >/dev/null 2>&1 || true; if command -v kronis >/dev/null 2>&1; then nohup kronis >/dev/null 2>&1 & else nohup \"$HOME/.local/bin/kronis\" >/dev/null 2>&1 & fi'");
         }
         function startDaemon() {
-            connectSource("sh -c 'systemctl --user start kronis-daemon.service >/dev/null 2>&1 || nohup ~/.local/bin/kronis-daemon >/dev/null 2>&1 &'");
+            root.daemonBusy = true;
+            root.daemonNotice = "Starting daemon...";
+            connectSource("sh -c '# KRONIS_START_DAEMON ts=" + Date.now() + "\nif systemctl --user is-active --quiet kronis-daemon.service 2>/dev/null; then true; elif systemctl --user start kronis-daemon.service 2>/dev/null; then true; elif command -v kronis-daemon >/dev/null 2>&1; then nohup kronis-daemon >/dev/null 2>&1 & elif [ -x \"$HOME/.local/bin/kronis-daemon\" ]; then nohup \"$HOME/.local/bin/kronis-daemon\" >/dev/null 2>&1 & fi'");
         }
     }
 
@@ -858,7 +928,7 @@ PlasmoidItem {
                     color: "#6c63ff"
                     PlasmaComponents.Label {
                         anchors.centerIn: parent
-                        text: "Start Daemon"
+                        text: root.daemonBusy ? "Starting..." : "Start Daemon"
                         color: "#ffffff"
                         font.family: "Azeret Mono"
                         font.pixelSize: 11
@@ -869,7 +939,7 @@ PlasmoidItem {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             execLauncher.startDaemon();
-                            root.fetchStatus();
+                            root.readIpcToken();
                         }
                     }
                 }
@@ -897,13 +967,41 @@ PlasmoidItem {
             }
 
             // 1-Tap Quick Switch Grid
-            PlasmaComponents.Label {
+            RowLayout {
                 visible: root.isOnline
-                text: "QUICK SWITCH"
-                color: "#6b6b80"
-                font.family: "Azeret Mono"
-                font.pixelSize: 9
-                font.letterSpacing: 1.2
+                Layout.fillWidth: true
+
+                PlasmaComponents.Label {
+                    text: "QUICK SWITCH"
+                    color: "#6b6b80"
+                    font.family: "Azeret Mono"
+                    font.pixelSize: 9
+                    font.letterSpacing: 1.2
+                    Layout.fillWidth: true
+                }
+
+                Rectangle {
+                    radius: 4
+                    color: "#1b1d2a"
+                    border.width: 1
+                    border.color: "#2e2e40"
+                    Layout.preferredHeight: 18
+                    Layout.preferredWidth: aiRunLbl.implicitWidth + 10
+
+                    PlasmaComponents.Label {
+                        id: aiRunLbl
+                        anchors.centerIn: parent
+                        text: "Run AI"
+                        color: "#a49fff"
+                        font.family: "Azeret Mono"
+                        font.pixelSize: 9
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.triggerAiPass()
+                    }
+                }
             }
 
             GridLayout {
@@ -959,7 +1057,17 @@ PlasmoidItem {
 
             Item { Layout.fillHeight: true }
 
-            // Footer metadata
+            // Footer metadata + notice when offline
+            PlasmaComponents.Label {
+                visible: !root.isOnline && root.daemonNotice.length > 0
+                text: root.daemonNotice
+                color: "#a49fff"
+                font.family: "Azeret Mono"
+                font.pixelSize: 9.5
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 PlasmaComponents.Label {

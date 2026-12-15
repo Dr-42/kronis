@@ -166,6 +166,8 @@ pub struct DevicePresencePayload {
     #[serde(default)]
     pub ai_heartbeat_ms: Option<i64>,
     #[serde(default)]
+    pub system_one_ready: Option<bool>,
+    #[serde(default)]
     pub telemetry_context: Option<Value>,
 }
 

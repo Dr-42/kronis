@@ -7,13 +7,18 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
@@ -50,6 +55,9 @@ class KronisDaemonService : Service() {
 
         @JvmStatic
         external fun nativeStartDaemon(dataDir: String): Boolean
+
+        @JvmStatic
+        external fun nativeSetPowerState(screenOn: Boolean, wifiConnected: Boolean)
 
         fun ensureStarted(context: Context) {
             val intent = Intent(context.applicationContext, KronisDaemonService::class.java)
@@ -89,6 +97,23 @@ class KronisDaemonService : Service() {
     private var lastPostedAlertId: String? = null
     @Volatile
     private var lastAlertFirstSeenLocalMs: Long = 0L
+    @Volatile
+    private var screenInteractive: Boolean = true
+    @Volatile
+    private var wifiConnected: Boolean = true
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val interactive = action != Intent.ACTION_SCREEN_OFF
+            screenInteractive = interactive
+            pushNativePowerState()
+            if (interactive) {
+                scheduleImmediatePoll(300L)
+            }
+        }
+    }
 
     private val locationListener = LocationListener { loc ->
         onPhoneLocationFix(loc)
@@ -147,6 +172,8 @@ class KronisDaemonService : Service() {
 
         if (!isRunning) {
             isRunning = true
+            updateInitialPowerState()
+            registerPowerMonitors()
             startNativeDaemon()
             btBridge = KronisBluetoothHubBridge(applicationContext).also { it.start() }
             startWidgetAndGpsLoop()
@@ -167,7 +194,7 @@ class KronisDaemonService : Service() {
             } catch (t: Throwable) {
                 android.util.Log.e("KRONIS_HC", "HealthConnect sync loop error", t)
             }
-        }, 8, 300, TimeUnit.SECONDS)
+        }, 12, 900, TimeUnit.SECONDS)
     }
 
     private fun startNativeDaemon() {
@@ -180,59 +207,146 @@ class KronisDaemonService : Service() {
                 }
                 val dataDir = appCtx.applicationInfo.dataDir
                 nativeStartDaemon(dataDir)
+                pushNativePowerState()
                 KronisWidgetProvider.refreshAllWidgets(appCtx)
             } catch (_: Throwable) {
             }
         }
     }
 
-    private fun startWidgetAndGpsLoop() {
-        widgetRefreshFuture?.cancel(false)
-        val appCtx = applicationContext
-        widgetRefreshFuture = scheduler.scheduleWithFixedDelay({
-            try {
-                val raw = KronisWidgetProvider.httpCall("GET", "/status")
-                if (raw != null) {
-                    val root = JSONObject(raw)
-                    workoutActive = root.optBoolean("workout_active", false)
-                    gpsTrackingEnabled = root.optBoolean("gps_tracking_enabled", true)
-                    val suppressedByPolicy = root.optBoolean("gps_suppressed", false)
+    private fun updateInitialPowerState() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        screenInteractive = pm?.isInteractive ?: true
+        wifiConnected = detectWifiConnected()
+        pushNativePowerState()
+    }
 
-                    val zones = mutableListOf<StaticZoneRule>()
-                    val arr = root.optJSONArray("static_zones")
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.optJSONObject(i) ?: continue
-                            zones.add(
-                                StaticZoneRule(
-                                    name = obj.optString("name", "Home"),
-                                    lat = obj.optDouble("lat", 0.0),
-                                    lon = obj.optDouble("lon", 0.0),
-                                    radiusM = obj.optDouble("radius_m", 150.0)
-                                )
-                            )
-                        }
-                    }
-                    staticZones = zones
+    private fun detectWifiConnected(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
-                    val alertObj = root.optJSONObject("pending_alert")
-                    syncSuggestionNotification(alertObj)
+    private fun pushNativePowerState() {
+        if (!nativeLoaded) return
+        try {
+            nativeSetPowerState(screenInteractive, wifiConnected)
+        } catch (_: Throwable) {
+        }
+    }
 
-                    val insideStatic = isLastKnownInsideStaticZone(zones)
-                    if (workoutActive && gpsTrackingEnabled && !suppressedByPolicy && !insideStatic) {
-                        startPhoneGpsIfPermitted()
-                    } else {
-                        stopPhoneGps()
-                    }
-                }
-
-                val pm = appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager
-                if (pm.isInteractive) {
-                    KronisWidgetProvider.refreshAllWidgets(appCtx)
-                }
-            } catch (_: Throwable) {
+    private fun registerPowerMonitors() {
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
-        }, 5, 6, TimeUnit.SECONDS)
+            registerReceiver(screenReceiver, filter)
+        } catch (_: Throwable) {
+        }
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    wifiConnected = detectWifiConnected()
+                    pushNativePowerState()
+                }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val nowWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    if (nowWifi != wifiConnected) {
+                        wifiConnected = nowWifi
+                        pushNativePowerState()
+                    }
+                }
+                override fun onLost(network: Network) {
+                    wifiConnected = detectWifiConnected()
+                    pushNativePowerState()
+                }
+            }
+            networkCallback = cb
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun scheduleImmediatePoll(delayMs: Long) {
+        widgetRefreshFuture?.cancel(false)
+        widgetRefreshFuture = scheduler.schedule({
+            runAdaptivePollCycle()
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun startWidgetAndGpsLoop() {
+        scheduleImmediatePoll(4_000L)
+    }
+
+    private fun runAdaptivePollCycle() {
+        if (!isRunning) return
+        val appCtx = applicationContext
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isScreenOn = pm?.isInteractive ?: screenInteractive
+        screenInteractive = isScreenOn
+        try {
+            val endpoint = if (isScreenOn) "/status" else "/lite-status"
+            val raw = KronisWidgetProvider.httpCall("GET", endpoint)
+            if (raw != null) {
+                val root = JSONObject(raw)
+                workoutActive = root.optBoolean("workout_active", false)
+                gpsTrackingEnabled = root.optBoolean("gps_tracking_enabled", true)
+                val suppressedByPolicy = root.optBoolean("gps_suppressed", false)
+
+                val zones = mutableListOf<StaticZoneRule>()
+                val arr = root.optJSONArray("static_zones")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        zones.add(
+                            StaticZoneRule(
+                                name = obj.optString("name", "Home"),
+                                lat = obj.optDouble("lat", 0.0),
+                                lon = obj.optDouble("lon", 0.0),
+                                radiusM = obj.optDouble("radius_m", 150.0)
+                            )
+                        )
+                    }
+                }
+                staticZones = zones
+
+                val alertObj = root.optJSONObject("pending_alert")
+                syncSuggestionNotification(alertObj)
+
+                val insideStatic = isLastKnownInsideStaticZone(zones)
+                if (workoutActive && gpsTrackingEnabled && !suppressedByPolicy && !insideStatic) {
+                    startPhoneGpsIfPermitted()
+                } else {
+                    stopPhoneGps()
+                }
+            }
+
+            if (isScreenOn) {
+                KronisWidgetProvider.refreshAllWidgets(appCtx)
+            }
+        } catch (_: Throwable) {
+        }
+        val nextDelayMs = when {
+            isScreenOn -> 25_000L
+            workoutActive && gpsTrackingEnabled -> 15_000L
+            else -> 180_000L
+        }
+        if (isRunning) {
+            widgetRefreshFuture = scheduler.schedule({
+                runAdaptivePollCycle()
+            }, nextDelayMs, TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun hasLocationPermission(): Boolean {
@@ -332,6 +446,19 @@ class KronisDaemonService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Throwable) {
+        }
+        try {
+            val cb = networkCallback
+            if (cb != null) {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Throwable) {
+        }
+        networkCallback = null
         btBridge?.stop()
         btBridge = null
         stopPhoneGps()

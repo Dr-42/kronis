@@ -1173,10 +1173,27 @@ pub async fn record_micro_label(
         let db = state.db.lock().await;
         let active = db.active_timeblock(&space).map_err(|e| e.to_string())?;
         let resolved_target = target_node_id.or_else(|| active.as_ref().map(|b| b.id.clone()));
+        let resolved_label = if effective_negative && clean_label.eq_ignore_ascii_case("Wrong label") {
+            resolved_target
+                .as_deref()
+                .and_then(|tid| db.get_node(tid).ok().flatten())
+                .and_then(|n| {
+                    n.payload
+                        .get("activity_type")
+                        .or_else(|| n.payload.get("label"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| clean_label.clone())
+        } else {
+            clean_label.clone()
+        };
 
         let micro_id = new_uuid_v7();
         let payload = MicroLabelPayload {
-            label: clean_label.clone(),
+            label: resolved_label,
             context: context.trim().to_string(),
             target_node_id: resolved_target.clone(),
             is_negative: effective_negative,
@@ -1277,9 +1294,23 @@ pub fn resolve_inference_in_db(
     let inf_payload: InferencePayload =
         serde_json::from_value(inf_node.payload).map_err(|e| e.to_string())?;
 
+    let micro_id = format!("ml:inf:{node_id}");
+    if inf_node.deleted
+        && let Ok(Some(existing_verdict)) = db.find_inference_verdict(space, node_id)
+        && let Ok(prev) = serde_json::from_value::<MicroLabelPayload>(existing_verdict.payload)
+        && prev.is_negative == !accept
+    {
+        return Ok((existing_verdict.id, None));
+    }
+
     db.tombstone_node(node_id, ts).map_err(|e| e.to_string())?;
 
-    let micro_id = new_uuid_v7();
+    let existing_created = db
+        .get_node(&micro_id)
+        .ok()
+        .flatten()
+        .map(|n| n.created_at)
+        .unwrap_or(ts);
     let micro_payload = MicroLabelPayload {
         label: inf_payload.label.clone(),
         context: "inference_review".to_string(),
@@ -1292,7 +1323,7 @@ pub fn resolve_inference_in_db(
         kind: "MicroLabel".to_string(),
         space: space.to_string(),
         owner: owner.to_string(),
-        created_at: ts,
+        created_at: existing_created,
         updated_at: ts,
         deleted: false,
         payload: serde_json::to_value(&micro_payload).map_err(|e| e.to_string())?,
@@ -1314,14 +1345,20 @@ pub fn resolve_inference_in_db(
                 evidence,
             )
             .map_err(|e| e.to_string())?;
+        let edge_id = format!("edge:inf:{node_id}");
+        let edge_created = db
+            .list_edges_to(node_id, space)
+            .ok()
+            .and_then(|edges| edges.into_iter().find(|e| e.id == edge_id).map(|e| e.created_at))
+            .unwrap_or(ts);
         let edge = Edge {
-            id: new_uuid_v7(),
+            id: edge_id,
             kind: "inferred_from".to_string(),
             src: rec.id.clone(),
             dst: node_id.to_string(),
             space: space.to_string(),
             owner: owner.to_string(),
-            created_at: ts,
+            created_at: edge_created,
             updated_at: ts,
             deleted: false,
             payload: json!({ "confidence": inf_payload.confidence }),

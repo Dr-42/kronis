@@ -331,7 +331,9 @@ export default defineComponent({
   },
   async mounted() {
     this.timerId = window.setInterval(() => {
-      this.nowMs = Date.now();
+      if (!document.hidden) {
+        this.nowMs = Date.now();
+      }
     }, 30 * 1000);
     await this.loadSunHours();
   },

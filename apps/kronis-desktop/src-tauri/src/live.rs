@@ -3,7 +3,10 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -11,8 +14,8 @@ use chrono::{Local, TimeZone, Timelike};
 use ed25519_dalek::SigningKey;
 use kronis_ai::{
     build_system_one_request, evaluate_pattern_snapshot, extract_windows, load_choice_options,
-    score_decision_candidates, ContextSignals, DecisionScorer, FeatureWindow, FeedbackRecord,
-    SystemOneDecisionResponse, TelemetryEvent as AiEvent, WindowConfig,
+    score_decision_candidates, ContextSignals, DecisionScorer, FeatureVector, FeatureWindow,
+    FeedbackRecord, SystemOneDecisionResponse, TelemetryEvent as AiEvent, WindowConfig,
 };
 use kronis_core::{
     fitness::{haversine_meters, is_valid_coord, is_workout_activity},
@@ -55,7 +58,26 @@ const PRESENCE_WRITE_THROTTLE_MS: i64 = 8_000;
 const AI_HEARTBEAT_WRITE_THROTTLE_MS: i64 = 20_000;
 const AI_LEADER_TTL_MS: i64 = 65_000;
 const PRIORITY_GRACE_MS: i64 = 8_000;
-const AUTO_SYNC_INTERVAL_MS: i64 = 4_000;
+const AUTO_SYNC_INTERVAL_MS: i64 = 12_000;
+const ANDROID_SYNC_SCREEN_ON_MS: i64 = 60_000;
+const ANDROID_SYNC_SCREEN_OFF_MS: i64 = 300_000;
+
+static ANDROID_SCREEN_ON: AtomicBool = AtomicBool::new(true);
+static ANDROID_WIFI_CONNECTED: AtomicBool = AtomicBool::new(true);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_android_power_state(screen_on: bool, wifi_connected: bool) -> bool {
+    let prev = ANDROID_SCREEN_ON.swap(screen_on, Ordering::Relaxed);
+    ANDROID_WIFI_CONNECTED.store(wifi_connected, Ordering::Relaxed);
+    prev
+}
+
+fn is_private_or_lan_addr(addr: std::net::SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetActiveBlock {
@@ -280,8 +302,11 @@ pub struct LiveRuntime {
     alert_notified_os: Mutex<HashSet<String>>,
     active_linux_notifs: Mutex<HashMap<String, u32>>,
     last_peer_sync_ms: Mutex<i64>,
+    peer_backoff_until_ms: Mutex<HashMap<String, i64>>,
+    peer_fail_counts: Mutex<HashMap<String, u32>>,
     last_phone_gps_ms: Mutex<i64>,
     last_known_coord: Mutex<Option<(f64, f64, i64)>>,
+    system_one_ready_cache: Mutex<(bool, i64)>,
     system_one_client: reqwest::Client,
     app_handle: std::sync::Mutex<Option<AppHandle>>,
 }
@@ -301,6 +326,7 @@ impl LiveRuntime {
         location_zone: String,
     ) -> Arc<Self> {
         let _ = crate::security::load_or_create_ipc_token(&data_dir);
+        let initial_offsets = load_telemetry_offsets(&data_dir);
         let initial = LiveTelemetryDto {
             hub_addr,
             sync_addr: "0.0.0.0:11204".to_string(),
@@ -322,7 +348,7 @@ impl LiveRuntime {
             status: Arc::new(Mutex::new(initial)),
             wake_notify: Arc::new(Notify::new()),
             sync_state: Arc::new(Mutex::new(None)),
-            file_offsets: Mutex::new(HashMap::new()),
+            file_offsets: Mutex::new(initial_offsets),
             rolling_events: Mutex::new(VecDeque::with_capacity(ROLLING_WINDOW_CAP)),
             last_inference_by_label: Mutex::new(HashMap::new()),
             last_ai_signature: Mutex::new((String::new(), 0)),
@@ -333,8 +359,11 @@ impl LiveRuntime {
             alert_notified_os: Mutex::new(HashSet::new()),
             active_linux_notifs: Mutex::new(HashMap::new()),
             last_peer_sync_ms: Mutex::new(0),
+            peer_backoff_until_ms: Mutex::new(HashMap::new()),
+            peer_fail_counts: Mutex::new(HashMap::new()),
             last_phone_gps_ms: Mutex::new(0),
             last_known_coord: Mutex::new(None),
+            system_one_ready_cache: Mutex::new((false, 0)),
             system_one_client: reqwest::Client::builder()
                 .timeout(Duration::from_millis(2_500))
                 .redirect(reqwest::redirect::Policy::none())
@@ -426,6 +455,49 @@ impl LiveRuntime {
         }
     }
 
+    async fn check_local_system_one_ready(&self, settings: &crate::theme::AppSettingsDto) -> bool {
+        if settings.ai_backend == "pattern_fusion" {
+            return false;
+        }
+        let now = now_ms();
+        {
+            let guard = self.system_one_ready_cache.lock().await;
+            if guard.1 > 0 && (now - guard.1) < 30_000 {
+                return guard.0;
+            }
+        }
+        let base_url = settings
+            .system_one_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .map(str::to_string)
+            .or_else(default_system_one_url);
+        let ready = if let Some(u) = base_url {
+            let health_url = u
+                .strip_suffix("/v1/systemone")
+                .map(|b| format!("{b}/health"))
+                .unwrap_or_else(|| format!("{}/health", u.trim_end_matches('/')));
+            match tokio::time::timeout(
+                Duration::from_millis(400),
+                self.system_one_client.get(health_url).send(),
+            )
+            .await
+            {
+                Ok(Ok(resp)) if resp.status().is_success() => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("ready").and_then(Value::as_bool))
+                    .unwrap_or(false),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        *self.system_one_ready_cache.lock().await = (ready, now);
+        ready
+    }
+
     pub async fn touch_device_presence(
         &self,
         device_id: &str,
@@ -470,6 +542,11 @@ impl LiveRuntime {
                 .and_then(|n| serde_json::from_value::<DevicePresencePayload>(n.payload).ok())
                 .and_then(|p| p.ai_heartbeat_ms)
         };
+        let sys1_ready = if device_id == self.device_id {
+            Some(self.check_local_system_one_ready(&settings).await)
+        } else {
+            None
+        };
         let payload = DevicePresencePayload {
             device_id: device_id.to_string(),
             device_name: device_name.to_string(),
@@ -480,6 +557,7 @@ impl LiveRuntime {
             ai_tier: Some(ai_tier),
             ai_role: Some(ai_role.to_string()),
             ai_heartbeat_ms: existing_hb,
+            system_one_ready: sys1_ready,
             telemetry_context,
         };
         let Ok(val) = serde_json::to_value(&payload) else {
@@ -597,6 +675,7 @@ impl LiveRuntime {
             let prev_sync_addr = existing
                 .and_then(|p| p.sync_addr)
                 .or_else(|| Some("0.0.0.0:11204".to_string()));
+            let sys1_ready = self.check_local_system_one_ready(&settings).await;
             let payload = DevicePresencePayload {
                 device_id: self.device_id.clone(),
                 device_name: self.device_name.clone(),
@@ -607,6 +686,7 @@ impl LiveRuntime {
                 ai_tier: Some(ai_tier),
                 ai_role: Some(ai_role.to_string()),
                 ai_heartbeat_ms: Some(now),
+                system_one_ready: Some(sys1_ready),
                 telemetry_context,
             };
             let Ok(val) = serde_json::to_value(&payload) else {
@@ -636,6 +716,7 @@ impl LiveRuntime {
         let settings = load_settings_file(&self.data_dir);
         let (self_tier, _) =
             detect_ai_tier_and_role(&settings, &self.device_kind, &self.device_name);
+        let self_sys1 = self.check_local_system_one_ready(&settings).await;
 
         let presence_nodes = {
             let db = self.db.lock().await;
@@ -643,7 +724,8 @@ impl LiveRuntime {
                 .unwrap_or_default()
         };
 
-        let mut candidates: Vec<(u16, String, String)> = vec![(
+        let mut candidates: Vec<(bool, u16, String, String)> = vec![(
+            self_sys1,
             self_tier,
             self.device_id.clone(),
             self.device_name.clone(),
@@ -664,7 +746,6 @@ impl LiveRuntime {
             if let Some(ctx_val) = p.telemetry_context
                 && let Ok(ctx) = serde_json::from_value::<MeshTelemetryContext>(ctx_val)
                 && now - ctx.captured_at_ms <= 90_000
-                && !ctx.windows.is_empty()
             {
                 remote_contexts.push((p.last_active_ms.max(ctx.captured_at_ms), ctx));
             }
@@ -673,15 +754,24 @@ impl LiveRuntime {
                     fallback_ai_tier_for_device(&p.device_kind, &p.device_name).0
                 });
                 if tier > 10 {
-                    candidates.push((tier, p.device_id, p.device_name));
+                    candidates.push((
+                        p.system_one_ready.unwrap_or(false),
+                        tier,
+                        p.device_id,
+                        p.device_name,
+                    ));
                 }
             }
         }
 
-        // Highest tier wins deterministically (NixOS GPU 300 > Phone NPU 200 > Desktop CPU 100);
-        // break equal-tier ties deterministically by lexicographically smallest device_id.
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let (leader_tier, leader_id, leader_name) = candidates.into_iter().next().unwrap_or((
+        // Prefer nodes with System-1 Laya loaded, then NixOS GPU 300 > Phone NPU 200 > Desktop CPU 100.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let (_sys1, leader_tier, leader_id, leader_name) = candidates.into_iter().next().unwrap_or((
+            self_sys1,
             self_tier,
             self.device_id.clone(),
             self.device_name.clone(),
@@ -703,6 +793,8 @@ impl LiveRuntime {
         if cfg.peers.is_empty() {
             return 0;
         }
+        let now = now_ms();
+        let wifi_up = !cfg!(target_os = "android") || ANDROID_WIFI_CONNECTED.load(Ordering::Relaxed);
         let space = self.space.lock().await.clone();
         let mut applied_total = 0usize;
         let mut last_err: Option<String> = None;
@@ -712,9 +804,18 @@ impl LiveRuntime {
             if trimmed.is_empty() {
                 continue;
             }
+            if cfg!(target_os = "android")
+                && let Some(&until_ms) = self.peer_backoff_until_ms.lock().await.get(trimmed)
+                && now < until_ms
+            {
+                continue;
+            }
             let addr = match trimmed.parse::<std::net::SocketAddr>() {
                 Ok(a) => a,
                 Err(_) => {
+                    if !wifi_up && trimmed.contains(".local") {
+                        continue;
+                    }
                     let Ok(mut addrs) = tokio::net::lookup_host(trimmed).await else {
                         last_err = Some(format!("lookup_host failed for {trimmed}"));
                         continue;
@@ -726,6 +827,10 @@ impl LiveRuntime {
                     a
                 }
             };
+            // Never wake cellular modem to probe private LAN IPs while away from Wi-Fi.
+            if !wifi_up && is_private_or_lan_addr(addr) {
+                continue;
+            }
             let res = tokio::time::timeout(
                 Duration::from_secs(3),
                 sync_bidirectional_shared(addr, &space, 0, &self.signing_key, &self.db, None),
@@ -734,12 +839,32 @@ impl LiveRuntime {
             match res {
                 Ok(Ok(sync_res)) => {
                     applied_total += sync_res.applied_changes;
+                    self.peer_fail_counts.lock().await.remove(trimmed);
+                    self.peer_backoff_until_ms.lock().await.remove(trimmed);
                 }
                 Ok(Err(e)) => {
                     last_err = Some(format!("{trimmed}: {e}"));
+                    let mut fails = self.peer_fail_counts.lock().await;
+                    let cnt = fails.entry(trimmed.to_string()).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    let wait_ms = (15_000i64 * (1i64 << (*cnt).min(4))).min(300_000);
+                    drop(fails);
+                    self.peer_backoff_until_ms
+                        .lock()
+                        .await
+                        .insert(trimmed.to_string(), now + wait_ms);
                 }
                 Err(_) => {
                     last_err = Some(format!("{trimmed}: timeout"));
+                    let mut fails = self.peer_fail_counts.lock().await;
+                    let cnt = fails.entry(trimmed.to_string()).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    let wait_ms = (15_000i64 * (1i64 << (*cnt).min(4))).min(300_000);
+                    drop(fails);
+                    self.peer_backoff_until_ms
+                        .lock()
+                        .await
+                        .insert(trimmed.to_string(), now + wait_ms);
                 }
             }
         }
@@ -838,11 +963,20 @@ impl LiveRuntime {
             .evaluate_ai(ctx, force_inference || batch_count > 0 || ctx_changed, force_inference)
             .await;
 
+        let sync_interval = if cfg!(target_os = "android") {
+            if ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
+                ANDROID_SYNC_SCREEN_ON_MS
+            } else {
+                ANDROID_SYNC_SCREEN_OFF_MS
+            }
+        } else {
+            AUTO_SYNC_INTERVAL_MS
+        };
         let now = now_ms();
         let should_sync = created_from_watch
             || updated_inference
             || presence_dirty
-            || (now - *self.last_peer_sync_ms.lock().await >= AUTO_SYNC_INTERVAL_MS);
+            || (now - *self.last_peer_sync_ms.lock().await >= sync_interval);
         let synced_changes = if should_sync {
             self.sync_peers_now().await
         } else {
@@ -879,9 +1013,10 @@ impl LiveRuntime {
         let mut new_batches = 0u64;
         let mut new_events = 0u64;
         let mut watch_mutated_graph = false;
+        let mut offsets_dirty = false;
 
         for path in files {
-            let prev_offset = {
+            let mut prev_offset = {
                 let offsets = self.file_offsets.lock().await;
                 offsets.get(&path).copied().unwrap_or(0)
             };
@@ -889,7 +1024,13 @@ impl LiveRuntime {
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || meta.len() <= prev_offset {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.len() < prev_offset {
+                prev_offset = 0;
+            }
+            if meta.len() == prev_offset {
                 continue;
             }
 
@@ -930,8 +1071,16 @@ impl LiveRuntime {
                 }
             }
 
-            let mut offsets = self.file_offsets.lock().await;
-            offsets.insert(path, cursor);
+            if cursor != prev_offset {
+                let mut offsets = self.file_offsets.lock().await;
+                offsets.insert(path, cursor);
+                offsets_dirty = true;
+            }
+        }
+
+        if offsets_dirty {
+            let snapshot = self.file_offsets.lock().await.clone();
+            save_telemetry_offsets(&self.data_dir, &snapshot);
         }
 
         if new_batches > 0 {
@@ -1169,17 +1318,17 @@ impl LiveRuntime {
             for (label, ctx, target_id, is_neg, ts_ms) in micro_labels_to_record {
                 let effective_neg = is_neg || label.eq_ignore_ascii_case("Wrong label");
                 if ctx == "inference_review" {
-                    let resolved_id = target_id.or_else(|| {
-                        db.list_nodes_by_kind("ActivityInference", &space)
-                            .ok()
-                            .and_then(|list| {
-                            list.into_iter().rev().find_map(|n| {
-                                serde_json::from_value::<InferencePayload>(n.payload)
-                                    .ok()
-                                    .filter(|p| p.label == label || effective_neg)
-                                    .map(|_| n.id)
-                            })
-                        })
+                    let resolved_id = target_id.clone().or_else(|| {
+                        db.find_recent_inference_for_review(
+                            &space,
+                            &label,
+                            effective_neg,
+                            ts_ms,
+                            900_000,
+                        )
+                        .ok()
+                        .flatten()
+                        .map(|n| n.id)
                     });
                     if let Some(inf_id) = resolved_id
                         && resolve_inference_in_db(
@@ -1198,17 +1347,42 @@ impl LiveRuntime {
                         }
                 }
 
-                let active_id = db.active_timeblock(&space).ok().flatten().map(|b| b.id);
+                let det_id = telemetry_micro_label_id(
+                    &device_id,
+                    ts_ms,
+                    &ctx,
+                    &label,
+                    effective_neg,
+                );
+                if db.get_node(&det_id).ok().flatten().is_some() {
+                    continue;
+                }
+
+                let target_block = db
+                    .find_timeblock_at(&space, ts_ms)
+                    .ok()
+                    .flatten()
+                    .or_else(|| db.active_timeblock(&space).ok().flatten());
+                let resolved_label = if effective_neg && label.eq_ignore_ascii_case("Wrong label") {
+                    target_block
+                        .as_ref()
+                        .map(|b| b.payload.activity_type.clone())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+                        .unwrap_or_else(|| label.clone())
+                } else {
+                    label.clone()
+                };
+                let target_block_id = target_block.as_ref().map(|b| b.id.clone());
                 let payload = MicroLabelPayload {
-                    label: label.clone(),
+                    label: resolved_label,
                     context: ctx.clone(),
-                    target_node_id: active_id,
+                    target_node_id: target_block_id,
                     is_negative: effective_neg,
                     ts_ms,
                 };
                 if let Ok(val) = serde_json::to_value(&payload) {
                     let node = Node {
-                        id: new_uuid_v7(),
+                        id: det_id,
                         kind: "MicroLabel".to_string(),
                         space: space.clone(),
                         owner: owner.clone(),
@@ -1222,6 +1396,13 @@ impl LiveRuntime {
                     }
                 }
                 if !effective_neg && !matches!(label.as_str(), "Start" | "Stop" | "Interrupted") {
+                    let should_replay = target_block
+                        .as_ref()
+                        .map(|b| b.payload.source != "manual" || now_ms() - ts_ms < 7_200_000)
+                        .unwrap_or(true);
+                    if !should_replay {
+                        continue;
+                    }
                     let title = human_activity_label(&label);
                     if db
                         .replay_historical_switch(
@@ -1695,9 +1876,9 @@ impl LiveRuntime {
             st.is_this_device_ai_leader = leader.is_self;
         }
 
-        // Single-device AI per mesh: non-leader nodes skip clustering & System-1 inference
-        // while a preferred peer (NixOS > Phone NPU > Laptop CPU) is online.
-        if !leader.is_self {
+        // Single-device AI per mesh: non-leader nodes skip background clustering & System-1
+        // while a preferred peer is online, unless the user explicitly invokes `force_pass`.
+        if !leader.is_self && !force_pass {
             return false;
         }
 
@@ -1714,42 +1895,83 @@ impl LiveRuntime {
             Vec::new()
         };
         let local_last_ts = local_windows.last().map(|w| w.end_ms).unwrap_or(0);
-        let remote_best = leader
+        let remote_with_windows = leader
             .remote_contexts
-            .into_iter()
-            .find(|(_, rc)| !rc.windows.is_empty());
+            .iter()
+            .find(|(_, rc)| !rc.windows.is_empty())
+            .cloned();
+        let freshest_active_remote = leader
+            .remote_contexts
+            .iter()
+            .find(|(_, rc)| !rc.digital_absent && rc.active_app.is_some())
+            .cloned();
 
-        let has_fresh_remote = remote_best
+        let has_fresh_remote_windows = remote_with_windows
             .as_ref()
             .map(|(rts, _)| local_windows.is_empty() || *rts > local_last_ts)
             .unwrap_or(false);
+        let has_fresh_remote_app = !has_fresh_remote_windows
+            && local_digital_absent
+            && freshest_active_remote.is_some();
 
-        if !run_inference && !has_fresh_remote {
+        if !run_inference && !has_fresh_remote_windows && !has_fresh_remote_app {
             return false;
         }
 
-        let (mut windows, signals, digital_absent) = if has_fresh_remote {
-            let (_, rc) = remote_best.expect("checked above");
-            let sig = ContextSignals {
-                location_zone: Some(rc.location_zone),
-                active_app: rc.active_app,
-                is_night: rc.is_night,
-                nearby_tools: Vec::new(),
-                motion_hint: None,
-            };
-            (rc.windows, sig, rc.digital_absent)
+        let mut windows = if has_fresh_remote_windows {
+            remote_with_windows
+                .as_ref()
+                .map(|(_, rc)| rc.windows.clone())
+                .unwrap_or_default()
         } else {
-            if local_windows.is_empty() {
-                return false;
-            }
-            let sig = ContextSignals {
-                location_zone: Some(ctx.location_zone.clone()),
-                active_app: ctx.active_app.clone(),
-                is_night: ctx.is_night,
-                nearby_tools: Vec::new(),
-                motion_hint: None,
-            };
-            (local_windows, sig, local_digital_absent)
+            local_windows
+        };
+
+        // Prefer active desktop/app context over an idle device's browser/absent state.
+        let (signals, digital_absent) = if !local_digital_absent && ctx.active_app.is_some() {
+            (
+                ContextSignals {
+                    location_zone: Some(ctx.location_zone.clone()),
+                    active_app: ctx.active_app.clone(),
+                    is_night: ctx.is_night,
+                    nearby_tools: Vec::new(),
+                    motion_hint: None,
+                },
+                false,
+            )
+        } else if let Some((_, ref rc)) = freshest_active_remote {
+            (
+                ContextSignals {
+                    location_zone: Some(rc.location_zone.clone()),
+                    active_app: rc.active_app.clone(),
+                    is_night: rc.is_night,
+                    nearby_tools: Vec::new(),
+                    motion_hint: None,
+                },
+                rc.digital_absent,
+            )
+        } else if let Some((_, ref rc)) = remote_with_windows {
+            (
+                ContextSignals {
+                    location_zone: Some(rc.location_zone.clone()),
+                    active_app: rc.active_app.clone(),
+                    is_night: rc.is_night,
+                    nearby_tools: Vec::new(),
+                    motion_hint: None,
+                },
+                rc.digital_absent,
+            )
+        } else {
+            (
+                ContextSignals {
+                    location_zone: Some(ctx.location_zone.clone()),
+                    active_app: ctx.active_app.clone(),
+                    is_night: ctx.is_night,
+                    nearby_tools: Vec::new(),
+                    motion_hint: None,
+                },
+                local_digital_absent,
+            )
         };
 
         let owner = self.owner.lock().await.clone();
@@ -1772,12 +1994,41 @@ impl LiveRuntime {
         };
         if let Some(ref tb) = active_tb {
             windows.retain(|w| w.end_ms > tb.payload.start_ms + 5_000);
-            if !force_pass && windows.len() < 2 {
+            if !force_pass && windows.len() < 2 && (digital_absent || signals.active_app.is_none()) {
                 return false;
             }
         }
+        // Between 10-minute Watch IMU bursts, keep evaluating digital app & HR context cleanly.
         if windows.is_empty() {
-            return false;
+            if digital_absent && !force_pass {
+                return false;
+            }
+            let (hr_mean, worn_ratio) = {
+                let st = self.status.lock().await;
+                (
+                    st.latest_hr_bpm.unwrap_or(0.0),
+                    if st.latest_worn == Some(false) { 0.0 } else { 1.0 },
+                )
+            };
+            windows.push(FeatureWindow {
+                start_ms: now - 5_000,
+                end_ms: now,
+                event_count: 1,
+                features: FeatureVector {
+                    accel_mag_mean: 9.81,
+                    accel_mag_std: 0.04,
+                    accel_mag_max: 9.88,
+                    accel_mag_zcr: 0.1,
+                    gyro_mag_mean: if digital_absent { 0.01 } else { 0.06 },
+                    gyro_mag_std: 0.02,
+                    hr_mean,
+                    hr_std: 0.0,
+                    steps_count: 0,
+                    worn_ratio,
+                    screen_on_ratio: if digital_absent { 0.0 } else { 1.0 },
+                    digital_absent,
+                },
+            });
         }
 
         let latest = &windows[windows.len() - 1];
@@ -1798,23 +2049,84 @@ impl LiveRuntime {
                 return false;
             };
 
+            let mut last_positive_ms: HashMap<String, i64> = HashMap::new();
+            if let Ok(blocks) = db.list_nodes_by_kind("TimeBlock", &space) {
+                for n in blocks {
+                    if let Ok(tb) = serde_json::from_value::<kronis_core::TimeBlockPayload>(n.payload)
+                        && !matches!(tb.source.as_str(), "seed" | "demo")
+                    {
+                        let key = tb.activity_type.trim().to_ascii_lowercase();
+                        let e = last_positive_ms.entry(key).or_insert(0);
+                        *e = (*e).max(tb.start_ms);
+                    }
+                }
+            }
+
             let mut scorer = DecisionScorer::default();
             let mut recently_rejected: HashSet<String> = HashSet::new();
+            let mut total_neg_counts: HashMap<String, usize> = HashMap::new();
+            let mut block_label_cache: HashMap<String, Option<String>> = HashMap::new();
             if let Ok(labels) = db.list_nodes_by_kind("MicroLabel", &space) {
                 for n in labels {
-                    if let Ok(ml) = serde_json::from_value::<MicroLabelPayload>(n.payload)
-                        && ml.is_negative
-                    {
-                        if now - ml.ts_ms <= 1_800_000 {
-                            recently_rejected.insert(ml.label.to_ascii_lowercase());
+                    if let Ok(ml) = serde_json::from_value::<MicroLabelPayload>(n.payload) {
+                        let mut eff_label = ml.label.trim().to_string();
+                        if ml.is_negative
+                            && eff_label.eq_ignore_ascii_case("wrong label")
+                            && let Some(ref tid) = ml.target_node_id
+                        {
+                            let looked = block_label_cache
+                                .entry(tid.clone())
+                                .or_insert_with(|| {
+                                    db.get_node(tid).ok().flatten().and_then(|tn| {
+                                        tn.payload
+                                            .get("activity_type")
+                                            .or_else(|| tn.payload.get("label"))
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| {
+                                                !s.is_empty()
+                                                    && !s.eq_ignore_ascii_case("wrong label")
+                                            })
+                                            .map(str::to_string)
+                                    })
+                                })
+                                .clone();
+                            if let Some(actual) = looked {
+                                eff_label = actual;
+                            }
                         }
-                        scorer.record_feedback(&FeedbackRecord::wrong_label(
-                            ml.label,
-                            ml.context,
-                            None,
-                            vec![],
-                        ));
+                        if eff_label.eq_ignore_ascii_case("wrong label") || eff_label.is_empty() {
+                            continue;
+                        }
+                        let lower = eff_label.to_ascii_lowercase();
+                        if !ml.is_negative {
+                            let e = last_positive_ms.entry(lower).or_insert(0);
+                            *e = (*e).max(ml.ts_ms);
+                            continue;
+                        }
+                        let last_pos = last_positive_ms.get(&lower).copied().unwrap_or(0);
+                        // Ignore old rejections that preceded manual usage of that activity
+                        if ml.ts_ms < last_pos && now - ml.ts_ms > 7_200_000 {
+                            continue;
+                        }
+                        *total_neg_counts.entry(lower.clone()).or_insert(0) += 1;
+                        if now - ml.ts_ms <= 7_200_000 {
+                            recently_rejected.insert(lower.clone());
+                        }
+                        if now - ml.ts_ms <= 14 * 86_400_000 {
+                            scorer.record_feedback(&FeedbackRecord::wrong_label(
+                                eff_label,
+                                ml.context,
+                                None,
+                                vec![],
+                            ));
+                        }
                     }
+                }
+            }
+            for (lbl, cnt) in total_neg_counts {
+                if cnt >= 2 && last_positive_ms.get(&lbl).copied().unwrap_or(0) == 0 {
+                    recently_rejected.insert(lbl);
                 }
             }
 
@@ -1887,13 +2199,22 @@ impl LiveRuntime {
                 .map(str::to_string)
                 .or_else(default_system_one_url)
             {
-                let req = build_system_one_request(
+                let mut req = build_system_one_request(
                     settings.system_one_model.clone(),
                     &snap,
                     active_label.as_deref(),
                     choices,
                     &recently_rejected,
                 );
+                req.state.active_block_duration_min = active_tb
+                    .as_ref()
+                    .map(|tb| ((now - tb.payload.start_ms).max(0) / 60_000) as u64);
+                if let Some(ref app) = snap.active_app {
+                    req.state.concrete_signals.push(format!("active_app:{app}"));
+                }
+                if !snap.location_zone.is_empty() {
+                    req.state.concrete_signals.push(format!("zone:{}", snap.location_zone));
+                }
                 self.query_system_one_http(&url, &req).await
             } else {
                 None
@@ -1920,15 +2241,23 @@ impl LiveRuntime {
         if scored.band == InferenceBand::Suppress || scored.label == "unknown" {
             return false;
         }
-        if !force_pass && scored.confidence < 0.55 {
-            return false;
-        }
         let has_concrete_signal = scored.evidence.iter().any(|ev| {
             ev.starts_with("app:")
                 || ev.starts_with("motion:high")
                 || ev.starts_with("motion:walking")
                 || ev.starts_with("tool:")
         });
+        let min_propose_conf = if digital_absent
+            && !has_concrete_signal
+            && matches!(snap.motion_pattern, kronis_ai::MotionPattern::Still | kronis_ai::MotionPattern::ReadingPosture)
+        {
+            0.72
+        } else {
+            0.55
+        };
+        if !force_pass && scored.confidence < min_propose_conf {
+            return false;
+        }
         if !force_pass
             && recent_closed_lower.as_deref() == Some(scored.label.to_ascii_lowercase().as_str())
         {
@@ -2658,9 +2987,18 @@ pub fn spawn_background_services(
     tokio::spawn(async move {
         let _ = worker_rt.run_once(false).await;
         loop {
+            let sleep_secs = if cfg!(target_os = "android") {
+                if ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
+                    20
+                } else {
+                    120
+                }
+            } else {
+                6
+            };
             tokio::select! {
                 _ = worker_rt.wake_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
             }
             let _ = worker_rt.run_once(false).await;
         }
@@ -2715,10 +3053,15 @@ async fn detect_device_context(data_dir: &Path) -> DetectedContext {
     let is_night = !(6..22).contains(&hour);
 
     if cfg!(target_os = "android") {
+        let screen_on = ANDROID_SCREEN_ON.load(Ordering::Relaxed);
         return DetectedContext {
             location_zone: settings.location_zone,
-            active_app: Some("mobile_app".to_string()),
-            screen_locked: false,
+            active_app: if screen_on {
+                Some("mobile_app".to_string())
+            } else {
+                None
+            },
+            screen_locked: !screen_on,
             is_night,
         };
     }
@@ -2802,9 +3145,11 @@ async fn detect_active_app() -> Option<String> {
                     continue;
                 }
                 let lower = comm.to_ascii_lowercase();
-                if ["hollow", "steam", "gamescope", "lutris", "heroic", "wine64", "retroarch"]
-                    .iter()
-                    .any(|k| lower.contains(k))
+                if lower != "steam"
+                    && lower != "steamwebhelper"
+                    && ["hollow", "silksong", "gamescope", "lutris", "heroic", "retroarch", "wine64-preloader", "steam_app"]
+                        .iter()
+                        .any(|k| lower.contains(k))
                 {
                     return Some("gaming".to_string());
                 }
@@ -2959,6 +3304,30 @@ async fn handle_widget_http(
             if let Ok(body) = serde_json::to_string(&status) {
                 let _ = write_http_json(&mut stream, 200, &body).await;
             }
+        }
+        "/lite-status" => {
+            let st = runtime.status.lock().await.clone();
+            let settings = load_settings_file(&runtime.data_dir);
+            let space = runtime.space.lock().await.clone();
+            let active_tb = {
+                let db = runtime.db.lock().await;
+                db.active_timeblock(&space).ok().flatten()
+            };
+            let workout_active = active_tb
+                .as_ref()
+                .map(|b| is_workout_activity(&b.payload.activity_type))
+                .unwrap_or(false);
+            let (gps_suppressed, _, gps_enabled, _) = runtime.check_static_zone(None).await;
+            let body = serde_json::json!({
+                "online": true,
+                "workout_active": workout_active,
+                "gps_tracking_enabled": gps_enabled,
+                "gps_suppressed": gps_suppressed || !gps_enabled,
+                "static_zones": settings.static_zones,
+                "pending_alert": st.pending_alert,
+            })
+            .to_string();
+            let _ = write_http_json(&mut stream, 200, &body).await;
         }
         "/telemetry" => {
             let snap = runtime.snapshot().await;
@@ -3324,6 +3693,64 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn telemetry_offsets_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("telemetry_offsets.json")
+}
+
+fn load_telemetry_offsets(data_dir: &Path) -> HashMap<PathBuf, u64> {
+    let p = telemetry_offsets_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, u64>>(&raw) else {
+        return HashMap::new();
+    };
+    map.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect()
+}
+
+fn save_telemetry_offsets(data_dir: &Path, offsets: &HashMap<PathBuf, u64>) {
+    let serializable: HashMap<String, u64> = offsets
+        .iter()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), *v))
+        .collect();
+    if let Ok(json) = serde_json::to_string(&serializable) {
+        let dest = telemetry_offsets_path(data_dir);
+        let tmp = data_dir.join(format!(".telemetry_offsets.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, dest);
+        }
+    }
+}
+
+fn telemetry_micro_label_id(
+    device_id: &str,
+    ts_ms: i64,
+    context: &str,
+    label: &str,
+    is_negative: bool,
+) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let feed = |b: u8, s1: &mut u64, s2: &mut u64| {
+        *s1 ^= u64::from(b);
+        *s1 = s1.wrapping_mul(0x100000001b3);
+        *s2 = s2.wrapping_mul(0x100000001b3) ^ u64::from(b);
+    };
+    for part in [
+        device_id.as_bytes(),
+        &ts_ms.to_le_bytes(),
+        context.as_bytes(),
+        label.to_ascii_lowercase().as_bytes(),
+        &[u8::from(is_negative)],
+    ] {
+        feed(0xff, &mut h1, &mut h2);
+        for &b in part {
+            feed(b, &mut h1, &mut h2);
+        }
+    }
+    format!("ml:tel:{h1:016x}{h2:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3332,6 +3759,11 @@ mod tests {
     async fn single_mesh_ai_leader_prefers_nixos_then_phone_then_cpu() {
         let dir = std::env::temp_dir().join(format!("kronis-ai-elect-{}", new_uuid_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        let test_cfg = crate::theme::AppSettingsDto {
+            ai_backend: "pattern_fusion".to_string(),
+            ..Default::default()
+        };
+        let _ = crate::theme::save_settings_file(&dir, &test_cfg);
         let db = Arc::new(Mutex::new(KronisDb::open(&dir.join("kronis.db")).unwrap()));
         {
             let lock = db.lock().await;
@@ -3369,6 +3801,7 @@ mod tests {
                 ai_tier: Some(tier),
                 ai_role: None,
                 ai_heartbeat_ms: Some(hb),
+                system_one_ready: None,
                 telemetry_context: None,
             };
             let node = Node {
@@ -3399,6 +3832,7 @@ mod tests {
             ai_tier: Some(300),
             ai_role: Some("nixos_gpu".to_string()),
             ai_heartbeat_ms: Some(now - AI_LEADER_TTL_MS - 5_000),
+            system_one_ready: None,
             telemetry_context: None,
         };
         let nix_node = Node {
@@ -3499,6 +3933,112 @@ mod tests {
             .list_nodes_by_kind("ActivityInference", "private")
             .unwrap();
         assert!(pending.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_inference_and_watch_wrong_label_are_idempotent_and_exact() {
+        let dir = std::env::temp_dir().join(format!("kronis-verdict-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Mutex::new(KronisDb::open(&dir.join("kronis.db")).unwrap()));
+        let now = now_ms();
+        let inf_id = new_uuid_v7();
+        let tb_early = now - 600_000;
+        let tb_late = now - 60_000;
+        {
+            let lock = db.lock().await;
+            lock.seed_day_one("dr42", "private").unwrap();
+            lock.start_or_switch_timeblock("dr42", "private", tb_early, "break.rest", "Rest", "manual", vec![])
+                .unwrap();
+            lock.start_or_switch_timeblock("dr42", "private", tb_late, "coding", "Coding", "manual", vec![])
+                .unwrap();
+            lock.upsert_node(&Node {
+                id: inf_id.clone(),
+                kind: "ActivityInference".to_string(),
+                space: "private".to_string(),
+                owner: "dr42".to_string(),
+                created_at: now - 30_000,
+                updated_at: now - 30_000,
+                deleted: false,
+                payload: serde_json::json!({
+                    "label": "break.meal",
+                    "confidence": 0.72,
+                    "evidence": ["laya"],
+                    "band": "propose",
+                    "model_version": "laya"
+                }),
+            })
+            .unwrap();
+
+            // Resolving same inference twice produces one canonical MicroLabel row.
+            let (m1, _) = resolve_inference_in_db(&lock, "dr42", "private", &inf_id, false, now - 10_000).unwrap();
+            let (m2, _) = resolve_inference_in_db(&lock, "dr42", "private", &inf_id, false, now - 5_000).unwrap();
+            assert_eq!(m1, m2);
+            let mls = lock.list_nodes_by_kind("MicroLabel", "private").unwrap();
+            assert_eq!(mls.len(), 1);
+            assert_eq!(mls[0].payload["label"], "break.meal");
+        }
+
+        // Write a historical "Wrong label" telemetry event during tb_early and ingest twice via restart.
+        let tel_file = dir.join("telemetry/dr42/watch-test/1.jsonl");
+        std::fs::create_dir_all(tel_file.parent().unwrap()).unwrap();
+        let line = serde_json::json!({
+            "schema": 2,
+            "device_id": "watch-test",
+            "owner_id": "dr42",
+            "sent_at_ms": tb_early + 10_000,
+            "samples": [],
+            "events": [{
+                "ts_ms": tb_early + 10_000,
+                "kind": "micro_label",
+                "label": "Wrong label",
+                "context": "watch",
+                "is_negative": true
+            }]
+        })
+        .to_string();
+        std::fs::write(&tel_file, format!("{line}\n")).unwrap();
+
+        let owner = Arc::new(Mutex::new("dr42".to_string()));
+        let space = Arc::new(Mutex::new("private".to_string()));
+        let key = Arc::new(SigningKey::from_bytes(&[3u8; 32]));
+        let rt1 = LiveRuntime::new(
+            dir.clone(),
+            db.clone(),
+            owner.clone(),
+            space.clone(),
+            key.clone(),
+            "dev-fed".into(),
+            "saheli-lappy".into(),
+            "desktop".into(),
+            "127.0.0.1:11210".into(),
+            "home".into(),
+        );
+        let (b1, _, _) = rt1.ingest_new_jsonl_lines().await;
+        assert_eq!(b1, 1);
+
+        // Simulated restart with persisted offsets: 0 batches re-read!
+        let rt2 = LiveRuntime::new(
+            dir.clone(),
+            db.clone(),
+            owner,
+            space,
+            key,
+            "dev-fed".into(),
+            "saheli-lappy".into(),
+            "desktop".into(),
+            "127.0.0.1:11210".into(),
+            "home".into(),
+        );
+        let (b2, _, _) = rt2.ingest_new_jsonl_lines().await;
+        assert_eq!(b2, 0);
+
+        let mls = db.lock().await.list_nodes_by_kind("MicroLabel", "private").unwrap();
+        assert_eq!(mls.len(), 2);
+        let watch_ml = mls.iter().find(|n| n.id.starts_with("ml:tel:")).unwrap();
+        // Resolved actual activity label ("break.rest") instead of literal "Wrong label" or later "coding".
+        assert_eq!(watch_ml.payload["label"], "break.rest");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,7 +7,7 @@ use crate::{
     error::{KronisError, Result},
     ontology::{day_one_activity_types, day_one_registry_entries},
     schema::{enable_crr, load_crsqlite, resolve_crsqlite_path, KERNEL_DDL},
-    types::{new_uuid_v7, now_ms, CrrChange, Edge, Node, TypeCategory, TypeRegistryEntry},
+    types::{now_ms, CrrChange, Edge, Node, TypeCategory, TypeRegistryEntry},
 };
 
 pub struct KronisDb {
@@ -63,7 +63,7 @@ impl KronisDb {
         if existing_types.is_empty() {
             for act in day_one_activity_types() {
                 let node = Node {
-                    id: new_uuid_v7(),
+                    id: format!("acttype:{space}:{}", act.name),
                     kind: "ActivityType".to_string(),
                     space: space.to_string(),
                     owner: owner.to_string(),
@@ -151,6 +151,69 @@ impl KronisDb {
             params![id, ts_ms],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Finds the canonical `inference_review` MicroLabel for `inf_id` if already persisted.
+    pub fn find_inference_verdict(&self, space: &str, inf_id: &str) -> Result<Option<Node>> {
+        let canonical_id = format!("ml:inf:{inf_id}");
+        if let Some(node) = self.get_node(&canonical_id)?
+            && !node.deleted
+        {
+            return Ok(Some(node));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, space, owner, created_at, updated_at, deleted, payload
+             FROM nodes
+             WHERE kind = 'MicroLabel' AND space = ?1 AND deleted = 0
+               AND json_extract(payload, '$.target_node_id') = ?2
+               AND json_extract(payload, '$.context') = 'inference_review'
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![space, inf_id], Self::row_to_node)
+            .optional()
+            .map_err(KronisError::from)
+    }
+
+    /// Finds the most relevant recent `ActivityInference` around `ts_ms` for watch verdicts
+    /// without explicit `target_node_id`, checking active rows first then recently tombstoned rows
+    /// so synced alerts from another device never cause a watch verdict to be dropped.
+    pub fn find_recent_inference_for_review(
+        &self,
+        space: &str,
+        label: &str,
+        is_negative: bool,
+        ts_ms: i64,
+        max_age_ms: i64,
+    ) -> Result<Option<Node>> {
+        let min_created = ts_ms.saturating_sub(max_age_ms);
+        let max_created = ts_ms.saturating_add(120_000);
+        for want_deleted in [0i32, 1i32] {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, kind, space, owner, created_at, updated_at, deleted, payload
+                 FROM nodes
+                 WHERE kind = 'ActivityInference' AND space = ?1 AND deleted = ?2
+                   AND created_at >= ?3 AND created_at <= ?4
+                 ORDER BY created_at DESC
+                 LIMIT 20",
+            )?;
+            let rows = stmt.query_map(
+                params![space, want_deleted, min_created, max_created],
+                Self::row_to_node,
+            )?;
+            for row in rows {
+                let node = row?;
+                let inf_label = node
+                    .payload
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if is_negative || inf_label.eq_ignore_ascii_case(label) {
+                    return Ok(Some(node));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn upsert_edge(&self, edge: &Edge) -> Result<()> {
@@ -479,6 +542,7 @@ impl Drop for KronisDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::new_uuid_v7;
     use serde_json::json;
 
     #[test]

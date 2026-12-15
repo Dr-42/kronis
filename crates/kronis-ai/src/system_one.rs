@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use kronis_core::{ActivityTypePayload, InferenceBand, InferencePayload, KronisDb};
+use kronis_core::{
+    ActivityTypePayload, InferenceBand, InferencePayload, KronisDb, MicroLabelPayload,
+    TimeBlockPayload,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::fusion::{fuse_evidence, ContextSignals, FusionCandidate, MotionPattern};
@@ -35,6 +38,10 @@ pub struct SystemOneStatePacket {
     pub hr_mean: f64,
     pub steps_count: u64,
     pub active_block: Option<String>,
+    #[serde(default)]
+    pub active_block_duration_min: Option<u64>,
+    #[serde(default)]
+    pub concrete_signals: Vec<String>,
     pub pattern_priors: Vec<PatternPriorDto>,
     pub recent_rejections: Vec<String>,
 }
@@ -44,6 +51,10 @@ pub struct SystemOneChoiceOption {
     pub label: String,
     #[serde(default)]
     pub context_group: Option<String>,
+    #[serde(default)]
+    pub usage_count: usize,
+    #[serde(default)]
+    pub recent_titles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,7 +87,52 @@ pub fn load_choice_options(db: &KronisDb, space: &str) -> Vec<SystemOneChoiceOpt
     let Ok(nodes) = db.list_nodes_by_kind("ActivityType", space) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+
+    let mut usage_by_label: HashMap<String, (usize, i64, Vec<String>)> = HashMap::new();
+    if let Ok(blocks) = db.list_nodes_by_kind("TimeBlock", space) {
+        let mut parsed: Vec<(i64, TimeBlockPayload)> = blocks
+            .into_iter()
+            .filter_map(|n| {
+                serde_json::from_value::<TimeBlockPayload>(n.payload)
+                    .ok()
+                    .filter(|tb| !matches!(tb.source.as_str(), "seed" | "demo"))
+                    .map(|tb| (tb.start_ms, tb))
+            })
+            .collect();
+        parsed.sort_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, tb) in parsed {
+            let key = tb.activity_type.trim().to_ascii_lowercase();
+            let entry = usage_by_label
+                .entry(key)
+                .or_insert_with(|| (0, 0, Vec::new()));
+            entry.0 += 1;
+            entry.1 = entry.1.max(tb.start_ms);
+            let title = tb.title.trim();
+            if !title.is_empty()
+                && !title.eq_ignore_ascii_case(&tb.activity_type)
+                && !entry.2.iter().any(|t| t.eq_ignore_ascii_case(title))
+                && entry.2.len() < 3
+            {
+                entry.2.push(title.to_string());
+            }
+        }
+    }
+
+    let mut rejected_counts: HashMap<String, usize> = HashMap::new();
+    if let Ok(labels) = db.list_nodes_by_kind("MicroLabel", space) {
+        for n in labels {
+            if let Ok(ml) = serde_json::from_value::<MicroLabelPayload>(n.payload)
+                && ml.is_negative
+                && !ml.label.eq_ignore_ascii_case("wrong label")
+            {
+                *rejected_counts
+                    .entry(ml.label.trim().to_ascii_lowercase())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut out: Vec<(usize, i64, SystemOneChoiceOption)> = Vec::new();
     let mut seen = HashSet::new();
     for n in nodes {
         if let Ok(at) = serde_json::from_value::<ActivityTypePayload>(n.payload) {
@@ -84,16 +140,37 @@ pub fn load_choice_options(db: &KronisDb, space: &str) -> Vec<SystemOneChoiceOpt
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
                 continue;
             }
-            if seen.insert(trimmed.to_ascii_lowercase()) {
-                out.push(SystemOneChoiceOption {
+            let lower = trimmed.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            let (usage_count, last_used, recent_titles) = usage_by_label
+                .get(&lower)
+                .cloned()
+                .unwrap_or((0, 0, Vec::new()));
+            let rej = rejected_counts.get(&lower).copied().unwrap_or(0);
+            // Exclude never-used typo/phantom types that the user has already rejected.
+            if usage_count == 0 && rej > 0 {
+                continue;
+            }
+            out.push((
+                usage_count,
+                last_used,
+                SystemOneChoiceOption {
                     label: trimmed.to_string(),
                     context_group: at.context_group,
-                });
-            }
+                    usage_count,
+                    recent_titles,
+                },
+            ));
         }
     }
-    out.sort_by(|a, b| a.label.cmp(&b.label));
-    out
+    out.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.label.cmp(&b.2.label))
+    });
+    out.into_iter().map(|(_, _, opt)| opt).collect()
 }
 
 pub fn build_system_one_request(
@@ -105,6 +182,18 @@ pub fn build_system_one_request(
 ) -> SystemOneDecisionRequest {
     let mut rej: Vec<String> = recent_rejections.iter().cloned().collect();
     rej.sort();
+    // Only forward genuinely discriminative pattern priors into System-1 so catch-all clusters
+    // never bias Laya away from concrete active_app / sensor evidence.
+    let strong_priors = snapshot
+        .correlated_candidates
+        .iter()
+        .filter(|c| c.score >= 0.48 && (c.cluster_pmi_score > 0.12 || c.support_count >= 3))
+        .map(|c| PatternPriorDto {
+            label: c.label.clone(),
+            prior_score: c.score,
+            support_count: c.support_count,
+        })
+        .collect();
     SystemOneDecisionRequest {
         model,
         state: SystemOneStatePacket {
@@ -119,15 +208,9 @@ pub fn build_system_one_request(
             hr_mean: snapshot.hr_mean,
             steps_count: snapshot.steps_count,
             active_block: active_block.map(ToString::to_string),
-            pattern_priors: snapshot
-                .correlated_candidates
-                .iter()
-                .map(|c| PatternPriorDto {
-                    label: c.label.clone(),
-                    prior_score: c.score,
-                    support_count: c.support_count,
-                })
-                .collect(),
+            active_block_duration_min: None,
+            concrete_signals: Vec::new(),
+            pattern_priors: strong_priors,
             recent_rejections: rej,
         },
         choices,
@@ -211,6 +294,19 @@ pub fn score_decision_candidates(
         } else {
             active_scorer.model_version = "kronis-systemone-http-v1".to_string();
         }
+        let ext_stay = ext.evidence.iter().any(|e| e == "laya:stay");
+        if ext_stay && (ext.choice.trim().is_empty() || ext.choice.eq_ignore_ascii_case("unknown")) {
+            // Laya chose `continue_current` (no new shift). Keep only strong concrete foreground signals
+            // (e.g., active IDE/game/PDF) and suppress speculative cluster/habit guesses.
+            merged.retain(|_, cand| {
+                cand.confidence >= 0.78
+                    && cand.evidence.iter().any(|e| {
+                        e.starts_with("app:")
+                            || e.starts_with("tool:")
+                            || e.starts_with("motion:high")
+                    })
+            });
+        }
         let mut ext_candidates: Vec<(String, f32)> = Vec::new();
         if !ext.choice.trim().is_empty() && !ext.choice.eq_ignore_ascii_case("unknown") {
             ext_candidates.push((ext.choice.clone(), ext.confidence.clamp(0.0, 1.0)));
@@ -233,8 +329,21 @@ pub fn score_decision_candidates(
             }
             match merged.get_mut(&key) {
                 Some(existing) => {
-                    // Blend Stage-1 prior gently with the System-1 forward pass.
-                    existing.confidence = (prob * 0.78 + existing.confidence * 0.22).clamp(0.0, 0.99);
+                    // Preserve strong concrete foreground signals (IDE, PDF, workout, microscopy)
+                    // so a noisy Laya distribution cannot wipe out concrete sensor rules.
+                    let concrete_rule = existing.confidence >= 0.78
+                        && existing.evidence.iter().any(|e| {
+                            e.starts_with("app:")
+                                || e.starts_with("tool:")
+                                || e.starts_with("motion:high")
+                                || e.starts_with("motion:walking")
+                        });
+                    let blended = (prob * 0.78 + existing.confidence * 0.22).clamp(0.0, 0.99);
+                    existing.confidence = if concrete_rule {
+                        blended.max(existing.confidence * 0.85)
+                    } else {
+                        blended
+                    };
                     for item in ev {
                         if !existing.evidence.contains(&item) {
                             existing.evidence.push(item);
@@ -398,11 +507,100 @@ mod tests {
             vec![SystemOneChoiceOption {
                 label: "study.pathology".to_string(),
                 context_group: Some("study".to_string()),
+                usage_count: 3,
+                recent_titles: vec!["Robbins Slides".to_string()],
             }],
             &HashSet::new(),
         );
         let json = serde_json::to_string(&req).expect("serialize");
         assert!(json.contains("cluster-phys-0000"));
         assert!(json.contains("study.pathology"));
+    }
+
+    #[test]
+    fn load_choice_options_drops_rejected_unused_typos_and_ranks_by_usage() {
+        let db = KronisDb::open_in_memory().expect("db");
+        db.seed_day_one("dr42", "private").expect("seed");
+        // Add custom "Chores" and an unused typo "Cores"
+        let chores = kronis_core::Node {
+            id: "acttype:custom:chores".to_string(),
+            kind: "ActivityType".to_string(),
+            space: "private".to_string(),
+            owner: "dr42".to_string(),
+            created_at: 900,
+            updated_at: 900,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Chores",
+                "parent": null,
+                "color_hex": "#22c55e",
+                "context_group": "home"
+            }),
+        };
+        db.upsert_node(&chores).expect("upsert chores");
+        let typo = kronis_core::Node {
+            id: "acttype:typo:cores".to_string(),
+            kind: "ActivityType".to_string(),
+            space: "private".to_string(),
+            owner: "dr42".to_string(),
+            created_at: 1000,
+            updated_at: 1000,
+            deleted: false,
+            payload: serde_json::json!({
+                "name": "Cores",
+                "parent": null,
+                "color_hex": "#00ff00",
+                "context_group": "home"
+            }),
+        };
+        db.upsert_node(&typo).expect("upsert typo");
+        let rej = kronis_core::Node {
+            id: "ml:inf:rej-cores".to_string(),
+            kind: "MicroLabel".to_string(),
+            space: "private".to_string(),
+            owner: "dr42".to_string(),
+            created_at: 2000,
+            updated_at: 2000,
+            deleted: false,
+            payload: serde_json::to_value(MicroLabelPayload {
+                label: "Cores".to_string(),
+                context: "inference_review".to_string(),
+                target_node_id: Some("inf-cores".to_string()),
+                is_negative: true,
+                ts_ms: 2000,
+            })
+            .expect("json"),
+        };
+        db.upsert_node(&rej).expect("upsert rej");
+        db.start_or_switch_timeblock("dr42", "private", 3000, "Chores", "Upppp", "manual", vec![])
+            .expect("chores");
+
+        let opts = load_choice_options(&db, "private");
+        assert!(!opts.iter().any(|o| o.label == "Cores"));
+        assert_eq!(opts[0].label, "Chores");
+        assert_eq!(opts[0].usage_count, 1);
+    }
+
+    #[test]
+    fn laya_stay_response_suppresses_weak_guessing() {
+        let snap = dummy_snapshot();
+        let mut feat = dummy_features();
+        feat.digital_absent = true;
+        let ctx = ContextSignals {
+            location_zone: Some("home".to_string()),
+            active_app: None,
+            is_night: false,
+            nearby_tools: Vec::new(),
+            motion_hint: Some(MotionPattern::Still),
+        };
+        let ext = SystemOneDecisionResponse {
+            choice: "unknown".to_string(),
+            confidence: 0.0,
+            scores: vec![],
+            model_version: Some("laya-onnx".to_string()),
+            evidence: vec!["laya:stay".to_string()],
+        };
+        let out = score_decision_candidates(&snap, &feat, &ctx, Some(&ext), &DecisionScorer::default(), &HashSet::new());
+        assert_eq!(out.band, InferenceBand::Suppress);
     }
 }

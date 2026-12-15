@@ -92,19 +92,31 @@ impl DecisionScorer {
                 .unwrap_or(false);
         if is_negative {
             let key = (
-                feedback.predicted_label.clone(),
-                feedback.context_tag.clone(),
+                feedback.predicted_label.trim().to_ascii_lowercase(),
+                feedback.context_tag.trim().to_ascii_lowercase(),
             );
             *self.wrong_label_counts.entry(key).or_insert(0) += 1;
         }
     }
 
     pub fn score_candidate(&self, candidate: &FusionCandidate, context_tag: &str) -> InferencePayload {
-        let count = self
+        let lbl = candidate.label.trim().to_ascii_lowercase();
+        let ctx = context_tag.trim().to_ascii_lowercase();
+        let mut count = self
             .wrong_label_counts
-            .get(&(candidate.label.clone(), context_tag.to_string()))
+            .get(&(lbl.clone(), ctx.clone()))
             .copied()
             .unwrap_or(0);
+        for global_ctx in ["inference_review", "watch", "wrong_label"] {
+            if ctx != global_ctx {
+                count = count.saturating_add(
+                    self.wrong_label_counts
+                        .get(&(lbl.clone(), global_ctx.to_string()))
+                        .copied()
+                        .unwrap_or(0),
+                );
+            }
+        }
         let penalty = if count >= 2 {
             1.0
         } else {
@@ -217,5 +229,21 @@ mod tests {
         let stored = db.get_node(&node_id).expect("get").expect("exists");
         assert_eq!(stored.kind, "MicroLabel");
         assert_eq!(stored.payload["is_negative"], true);
+        let mut scorer_global = DecisionScorer::default();
+        scorer_global.record_feedback(&FeedbackRecord::wrong_label(
+            "Cores",
+            "inference_review",
+            Some("Wrong label".into()),
+            vec![],
+        ));
+        let cores_cand = FusionCandidate {
+            label: "Cores".to_string(),
+            confidence: 0.62,
+            evidence: vec!["laya".into()],
+            rule_id: "laya".into(),
+        };
+        // Rejection under "inference_review" must penalize candidates scored under zone "home".
+        let penalized_home = scorer_global.score_candidate(&cores_cand, "home");
+        assert!((penalized_home.confidence - 0.27).abs() < 1e-5);
     }
 }
