@@ -35,10 +35,10 @@ PlasmoidItem {
     property var graphBreakdown: []
     property var graphDays: []
     property var quickLabels: [
+        { "name": "focus", "label": "Focus", "color_hex": "#6c63ff" },
         { "name": "coding", "label": "Coding", "color_hex": "#22c55e" },
-        { "name": "study.pathology", "label": "Pathology", "color_hex": "#6c63ff" },
-        { "name": "clinical.microscopy", "label": "Microscope", "color_hex": "#b0483d" },
-        { "name": "study.anki", "label": "Anki", "color_hex": "#4f46e5" },
+        { "name": "study", "label": "Study", "color_hex": "#6366f1" },
+        { "name": "reading", "label": "Reading", "color_hex": "#a78bfa" },
         { "name": "break.rest", "label": "Rest", "color_hex": "#84cc16" },
         { "name": "workout", "label": "Workout", "color_hex": "#16a34a" }
     ]
@@ -54,7 +54,7 @@ PlasmoidItem {
 
     onArcBlocksChanged: if (typeof arcCanvas !== "undefined") arcCanvas.requestPaint()
     onGraphDaysChanged: if (typeof graphTrendCanvas !== "undefined") graphTrendCanvas.requestPaint()
-    onExpandedChanged: if (expanded) root.fetchStatus()
+    onExpandedChanged: if (root.expanded) root.fetchStatus()
 
     function formatDuration(ms) {
         if (ms < 0 || isNaN(ms)) return "00h 00m 00s";
@@ -1063,7 +1063,7 @@ PlasmoidItem {
                 text: root.daemonNotice
                 color: "#a49fff"
                 font.family: "Azeret Mono"
-                font.pixelSize: 9.5
+                font.pixelSize: 10
                 Layout.fillWidth: true
                 elide: Text.ElideRight
             }

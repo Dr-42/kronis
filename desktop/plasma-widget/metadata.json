@@ -10,7 +10,7 @@
     "Description": "Kronis Exocortex live block timer, cross-device priority alerts, and 1-tap activity switcher",
     "Icon": "org.dr42.kronis",
     "Id": "org.dr42.kronis.widget",
-    "License": "MIT",
+    "License": "BSD-2-Clause",
     "Name": "Kronis Exocortex",
     "Version": "0.1.0"
   },
