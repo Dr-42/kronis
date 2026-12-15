@@ -14,8 +14,9 @@ use chrono::{Local, TimeZone, Timelike};
 use ed25519_dalek::SigningKey;
 use kronis_ai::{
     build_system_one_request, evaluate_pattern_snapshot, extract_windows, load_choice_options,
-    score_decision_candidates, ContextSignals, DecisionScorer, FeatureVector, FeatureWindow,
-    FeedbackRecord, SystemOneDecisionResponse, TelemetryEvent as AiEvent, WindowConfig,
+    load_fusion_rules_from_dir, score_decision_candidates_with_rules, ContextSignals,
+    DecisionScorer, FeatureVector, FeatureWindow, FeedbackRecord, SystemOneDecisionResponse,
+    TelemetryEvent as AiEvent, WindowConfig,
 };
 use kronis_core::{
     fitness::{haversine_meters, is_valid_coord, is_workout_activity},
@@ -308,6 +309,8 @@ pub struct LiveRuntime {
     last_known_coord: Mutex<Option<(f64, f64, i64)>>,
     system_one_ready_cache: Mutex<(bool, i64)>,
     system_one_client: reqwest::Client,
+    #[cfg(not(target_os = "android"))]
+    native_laya: Arc<tokio::sync::OnceCell<Option<kronis_ai::NativeLayaEngine>>>,
     app_handle: std::sync::Mutex<Option<AppHandle>>,
 }
 
@@ -369,6 +372,8 @@ impl LiveRuntime {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            #[cfg(not(target_os = "android"))]
+            native_laya: Arc::new(tokio::sync::OnceCell::new()),
             app_handle: std::sync::Mutex::new(None),
         })
     }
@@ -466,33 +471,51 @@ impl LiveRuntime {
                 return guard.0;
             }
         }
-        let base_url = settings
-            .system_one_url
-            .as_deref()
-            .filter(|u| !u.trim().is_empty())
-            .map(str::to_string)
-            .or_else(default_system_one_url);
-        let ready = if let Some(u) = base_url {
-            let health_url = u
-                .strip_suffix("/v1/systemone")
-                .map(|b| format!("{b}/health"))
-                .unwrap_or_else(|| format!("{}/health", u.trim_end_matches('/')));
-            match tokio::time::timeout(
-                Duration::from_millis(400),
-                self.system_one_client.get(health_url).send(),
-            )
-            .await
-            {
-                Ok(Ok(resp)) if resp.status().is_success() => resp
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("ready").and_then(Value::as_bool))
-                    .unwrap_or(false),
-                _ => false,
+        #[cfg(not(target_os = "android"))]
+        let native_ready = {
+            if let Some(loaded) = self.native_laya.get() {
+                loaded.is_some()
+            } else {
+                kronis_ai::resolve_laya_model_dir(Some(&self.data_dir)).is_some()
+                    && kronis_ai::laya_native::resolve_onnxruntime_dylib_path(Some(&self.data_dir))
+                        .is_some()
             }
+        };
+        #[cfg(target_os = "android")]
+        let native_ready = false;
+
+        let ready = if native_ready {
+            true
         } else {
-            false
+            let base_url = settings
+                .system_one_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && u.starts_with("http"))
+                .map(str::to_string)
+                .or_else(default_system_one_url);
+            if let Some(u) = base_url {
+                let health_url = u
+                    .strip_suffix("/v1/systemone")
+                    .map(|b| format!("{b}/health"))
+                    .unwrap_or_else(|| format!("{}/health", u.trim_end_matches('/')));
+                match tokio::time::timeout(
+                    Duration::from_millis(400),
+                    self.system_one_client.get(health_url).send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if resp.status().is_success() => resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("ready").and_then(Value::as_bool))
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            } else {
+                false
+            }
         };
         *self.system_one_ready_cache.lock().await = (ready, now);
         ready
@@ -2190,43 +2213,89 @@ impl LiveRuntime {
             return false;
         }
 
-        // Stage 2: Optional external FOSS System-1 model pass, with PatternFusion local fallback.
+        // Stage 2: Native Rust Laya ONNX pass (with optional remote HTTP offload & JSON-rule fusion fallback).
         let ext_resp = if settings.ai_backend != "pattern_fusion" {
-            if let Some(url) = settings
+            let mut req = build_system_one_request(
+                settings.system_one_model.clone(),
+                &snap,
+                active_label.as_deref(),
+                choices,
+                &recently_rejected,
+            );
+            req.state.active_block_duration_min = active_tb
+                .as_ref()
+                .map(|tb| ((now - tb.payload.start_ms).max(0) / 60_000) as u64);
+            if let Some(ref app) = snap.active_app {
+                req.state.concrete_signals.push(format!("active_app:{app}"));
+            }
+            if !snap.location_zone.is_empty() {
+                req.state.concrete_signals.push(format!("zone:{}", snap.location_zone));
+            }
+
+            let remote_url = settings
                 .system_one_url
                 .as_deref()
-                .filter(|u| !u.trim().is_empty())
-                .map(str::to_string)
-                .or_else(default_system_one_url)
-            {
-                let mut req = build_system_one_request(
-                    settings.system_one_model.clone(),
-                    &snap,
-                    active_label.as_deref(),
-                    choices,
-                    &recently_rejected,
-                );
-                req.state.active_block_duration_min = active_tb
-                    .as_ref()
-                    .map(|tb| ((now - tb.payload.start_ms).max(0) / 60_000) as u64);
-                if let Some(ref app) = snap.active_app {
-                    req.state.concrete_signals.push(format!("active_app:{app}"));
-                }
-                if !snap.location_zone.is_empty() {
-                    req.state.concrete_signals.push(format!("zone:{}", snap.location_zone));
-                }
-                self.query_system_one_http(&url, &req).await
-            } else {
-                None
+                .map(str::trim)
+                .filter(|u| {
+                    u.starts_with("http")
+                        && !u.contains("127.0.0.1:8090")
+                        && !u.contains("localhost:8090")
+                })
+                .map(str::to_string);
+
+            let mut res: Option<SystemOneDecisionResponse> = None;
+            if let Some(ref url) = remote_url {
+                res = self.query_system_one_http(url, &req).await;
             }
+            #[cfg(not(target_os = "android"))]
+            if res.is_none() {
+                let data_dir = self.data_dir.clone();
+                let engine_opt = self
+                    .native_laya
+                    .get_or_init(|| async move {
+                        tokio::task::spawn_blocking(move || {
+                            kronis_ai::NativeLayaEngine::try_load_default(Some(&data_dir))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    })
+                    .await;
+                if let Some(engine) = engine_opt.as_ref() {
+                    let eng_cell = Arc::clone(&self.native_laya);
+                    let req_c = req.clone();
+                    let _ = engine;
+                    res = tokio::task::spawn_blocking(move || {
+                        eng_cell
+                            .get()
+                            .and_then(|o| o.as_ref())
+                            .and_then(|eng| eng.decide(&req_c).ok())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                }
+            }
+            if res.is_none()
+                && let Some(url) = settings
+                    .system_one_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("http"))
+            {
+                res = self.query_system_one_http(url, &req).await;
+            }
+            res
         } else {
             None
         };
 
-        let scored = score_decision_candidates(
+        let fusion_rules = load_fusion_rules_from_dir(&self.data_dir);
+        let scored = score_decision_candidates_with_rules(
             &snap,
             &features,
             &signals,
+            &fusion_rules,
             ext_resp.as_ref(),
             &scorer,
             &recently_rejected,

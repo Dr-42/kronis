@@ -1,0 +1,136 @@
+[
+  {
+    "id": "general",
+    "name": "General Productivity",
+    "description": "Balanced everyday starter blocks for focus, breaks, errands, movement, and sleep.",
+    "activity_types": [
+      { "name": "focus", "color_hex": "#6c63ff", "icon": "brain", "parent": "work", "context_group": "work" },
+      { "name": "coding", "color_hex": "#22c55e", "icon": "code-tags", "parent": "work", "context_group": "work" },
+      { "name": "writing", "color_hex": "#10b981", "icon": "file-document-outline", "parent": "work", "context_group": "work" },
+      { "name": "reading", "color_hex": "#a78bfa", "icon": "book-open-page-variant", "parent": "study", "context_group": "home" },
+      { "name": "study", "color_hex": "#6366f1", "icon": "school", "parent": "study", "context_group": "home" },
+      { "name": "meeting", "color_hex": "#06b6d4", "icon": "account-group", "parent": "work", "context_group": "work" },
+      { "name": "email", "color_hex": "#14b8a6", "icon": "email-outline", "parent": "admin", "context_group": null },
+      { "name": "admin", "color_hex": "#0ea5e9", "icon": "briefcase", "parent": "admin", "context_group": null },
+      { "name": "chores", "color_hex": "#34d399", "icon": "home-variant", "parent": "home", "context_group": "home" },
+      { "name": "break.meal", "color_hex": "#eab308", "icon": "food-apple", "parent": "break", "context_group": null },
+      { "name": "break.rest", "color_hex": "#84cc16", "icon": "coffee", "parent": "break", "context_group": null },
+      { "name": "break.walk", "color_hex": "#4ade80", "icon": "walk", "parent": "break", "context_group": null },
+      { "name": "commute", "color_hex": "#64748b", "icon": "car", "parent": "transit", "context_group": null },
+      { "name": "workout", "color_hex": "#16a34a", "icon": "dumbbell", "parent": "fitness", "context_group": "home" },
+      { "name": "sleep", "color_hex": "#1e3a8a", "icon": "sleep", "parent": "rest", "context_group": "home" },
+      { "name": "unknown", "color_hex": "#475569", "icon": "tag-outline", "parent": null, "context_group": null }
+    ],
+    "micro_labels": {
+      "hospital": ["focus", "meeting", "admin", "reading", "break.rest", "commute"],
+      "home": ["focus", "reading", "writing", "chores", "workout", "break.meal", "break.rest", "sleep"],
+      "universal": ["Start", "Stop", "Interrupted", "Wrong label"]
+    },
+    "extra_node_kinds": [],
+    "extra_edge_kinds": []
+  },
+  {
+    "id": "developer",
+    "name": "Software & Research",
+    "description": "Deep coding, debugging, design docs, meetings, and recovery blocks.",
+    "activity_types": [
+      { "name": "coding", "color_hex": "#22c55e", "icon": "code-tags", "parent": "craft", "context_group": "work" },
+      { "name": "debugging", "color_hex": "#f97316", "icon": "bug-outline", "parent": "craft", "context_group": "work" },
+      { "name": "research", "color_hex": "#6c63ff", "icon": "brain", "parent": "craft", "context_group": "work" },
+      { "name": "writing", "color_hex": "#10b981", "icon": "file-document-outline", "parent": "craft", "context_group": "work" },
+      { "name": "reading", "color_hex": "#a78bfa", "icon": "book-open-page-variant", "parent": "study", "context_group": "home" },
+      { "name": "meeting", "color_hex": "#06b6d4", "icon": "account-group", "parent": "admin", "context_group": "work" },
+      { "name": "email", "color_hex": "#14b8a6", "icon": "email-outline", "parent": "admin", "context_group": null },
+      { "name": "chores", "color_hex": "#34d399", "icon": "home-variant", "parent": "home", "context_group": "home" },
+      { "name": "break.meal", "color_hex": "#eab308", "icon": "food-apple", "parent": "break", "context_group": null },
+      { "name": "break.rest", "color_hex": "#84cc16", "icon": "coffee", "parent": "break", "context_group": null },
+      { "name": "commute", "color_hex": "#64748b", "icon": "car", "parent": "transit", "context_group": null },
+      { "name": "workout", "color_hex": "#16a34a", "icon": "dumbbell", "parent": "fitness", "context_group": "home" },
+      { "name": "sleep", "color_hex": "#1e3a8a", "icon": "sleep", "parent": "rest", "context_group": "home" },
+      { "name": "unknown", "color_hex": "#475569", "icon": "tag-outline", "parent": null, "context_group": null }
+    ],
+    "micro_labels": {
+      "hospital": ["coding", "meeting", "research", "break.rest", "commute"],
+      "home": ["coding", "research", "reading", "chores", "workout", "break.meal", "break.rest", "sleep"],
+      "universal": ["Start", "Stop", "Interrupted", "Wrong label"]
+    },
+    "extra_node_kinds": [],
+    "extra_edge_kinds": []
+  },
+  {
+    "id": "student",
+    "name": "Student & Academic",
+    "description": "Lectures, PDF reading, spaced repetition, writing, and campus life.",
+    "activity_types": [
+      { "name": "study.lecture", "color_hex": "#8b5cf6", "icon": "video", "parent": "study", "context_group": "campus" },
+      { "name": "study.pdf", "color_hex": "#6366f1", "icon": "book-open-page-variant", "parent": "study", "context_group": "home" },
+      { "name": "study.flashcards", "color_hex": "#4f46e5", "icon": "notebook", "parent": "study", "context_group": "home" },
+      { "name": "study.exam", "color_hex": "#818cf8", "icon": "brain", "parent": "study", "context_group": "home" },
+      { "name": "writing", "color_hex": "#10b981", "icon": "file-document-outline", "parent": "craft", "context_group": "home" },
+      { "name": "reading", "color_hex": "#c084fc", "icon": "book-open-variant", "parent": "reading", "context_group": "home" },
+      { "name": "admin.academic", "color_hex": "#38bdf8", "icon": "school", "parent": "admin", "context_group": null },
+      { "name": "chores", "color_hex": "#34d399", "icon": "home-variant", "parent": "home", "context_group": "home" },
+      { "name": "break.meal", "color_hex": "#eab308", "icon": "food-apple", "parent": "break", "context_group": null },
+      { "name": "break.rest", "color_hex": "#84cc16", "icon": "coffee", "parent": "break", "context_group": null },
+      { "name": "commute", "color_hex": "#64748b", "icon": "car", "parent": "transit", "context_group": null },
+      { "name": "workout", "color_hex": "#16a34a", "icon": "dumbbell", "parent": "fitness", "context_group": "home" },
+      { "name": "sleep", "color_hex": "#1e3a8a", "icon": "sleep", "parent": "rest", "context_group": "home" },
+      { "name": "unknown", "color_hex": "#475569", "icon": "tag-outline", "parent": null, "context_group": null }
+    ],
+    "micro_labels": {
+      "hospital": ["study.lecture", "admin.academic", "reading", "break.rest", "commute"],
+      "home": ["study.pdf", "study.flashcards", "study.exam", "writing", "chores", "workout", "break.meal", "break.rest", "sleep"],
+      "universal": ["Start", "Stop", "Interrupted", "Wrong label"]
+    },
+    "extra_node_kinds": [],
+    "extra_edge_kinds": []
+  },
+  {
+    "id": "clinical_medical",
+    "name": "Clinical & Medical Residency",
+    "description": "Hospital rounds, OPD/OT/lab procedures, academic study, and irregular shift recovery.",
+    "activity_types": [
+      { "name": "clinical.rounds", "color_hex": "#ef4444", "icon": "stethoscope", "parent": "clinical", "context_group": "hospital" },
+      { "name": "clinical.opd", "color_hex": "#f97316", "icon": "hospital-building", "parent": "clinical", "context_group": "hospital" },
+      { "name": "clinical.ot", "color_hex": "#dc2626", "icon": "heart-pulse", "parent": "clinical", "context_group": "hospital" },
+      { "name": "clinical.microscopy", "color_hex": "#b0483d", "icon": "microscope", "parent": "clinical", "context_group": "hospital" },
+      { "name": "clinical.admin", "color_hex": "#f59e0b", "icon": "clipboard-check-outline", "parent": "clinical", "context_group": "hospital" },
+      { "name": "study.medical", "color_hex": "#6c63ff", "icon": "flask", "parent": "study", "context_group": "home" },
+      { "name": "study.flashcards", "color_hex": "#4f46e5", "icon": "notebook", "parent": "study", "context_group": "home" },
+      { "name": "reading", "color_hex": "#c084fc", "icon": "book-open-variant", "parent": "reading", "context_group": "home" },
+      { "name": "writing", "color_hex": "#10b981", "icon": "file-document-outline", "parent": "craft", "context_group": "home" },
+      { "name": "admin.academic", "color_hex": "#38bdf8", "icon": "school", "parent": "admin", "context_group": null },
+      { "name": "break.meal", "color_hex": "#eab308", "icon": "food-apple", "parent": "break", "context_group": null },
+      { "name": "break.rest", "color_hex": "#84cc16", "icon": "coffee", "parent": "break", "context_group": null },
+      { "name": "commute", "color_hex": "#64748b", "icon": "car", "parent": "transit", "context_group": null },
+      { "name": "workout", "color_hex": "#16a34a", "icon": "dumbbell", "parent": "fitness", "context_group": "home" },
+      { "name": "sleep", "color_hex": "#1e3a8a", "icon": "sleep", "parent": "rest", "context_group": "home" },
+      { "name": "unknown", "color_hex": "#475569", "icon": "tag-outline", "parent": null, "context_group": null }
+    ],
+    "micro_labels": {
+      "hospital": ["clinical.rounds", "clinical.opd", "clinical.ot", "clinical.microscopy", "clinical.admin", "break.rest", "commute"],
+      "home": ["study.medical", "study.flashcards", "reading", "writing", "workout", "break.meal", "break.rest", "sleep"],
+      "universal": ["Start", "Stop", "Interrupted", "Wrong label"]
+    },
+    "extra_node_kinds": [
+      {
+        "kind": "clinical.case",
+        "color": "#b0483d",
+        "icon": "microscope",
+        "label": "Clinical Case",
+        "payload_schema": {
+          "type": "object",
+          "properties": {
+            "title": { "type": "string" },
+            "specialty": { "type": "string" },
+            "exam_relevance": { "type": "integer", "minimum": 0, "maximum": 5 }
+          },
+          "required": ["title"]
+        }
+      }
+    ],
+    "extra_edge_kinds": [
+      { "kind": "appears_in_exam", "verb": "appears in", "color": "#7aa2f7" }
+    ]
+  }
+]

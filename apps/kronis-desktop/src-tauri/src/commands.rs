@@ -7,7 +7,7 @@ use std::{
 use ed25519_dalek::SigningKey;
 use kronis_core::{
     importer::import_time_scheduler_dir,
-    ontology::{default_micro_label_sets, MicroLabelSet},
+    ontology::{load_micro_label_sets_from_dir, MicroLabelSet},
     timeblocks::{AnalysisSummary, TimeBlockRecord},
     types::{
         new_uuid_v7, now_ms, ActivityTypePayload, Edge, InferenceBand, InferencePayload,
@@ -439,7 +439,7 @@ pub async fn get_home_state(
         active_block,
         blocks,
         activity_types,
-        micro_labels: default_micro_label_sets(),
+        micro_labels: load_micro_label_sets_from_dir(&state.data_dir),
         pending_inferences,
         recent_micro_labels,
         owner,
@@ -1016,6 +1016,7 @@ pub async fn add_activity_type(
 #[tauri::command]
 pub async fn update_activity_type(
     name: String,
+    new_name: Option<String>,
     color_hex: Option<String>,
     icon: Option<String>,
     icon_path: Option<String>,
@@ -1028,6 +1029,14 @@ pub async fn update_activity_type(
     if clean_name.is_empty() {
         return Err("Activity type name cannot be empty".to_string());
     }
+    let clean_new_name = new_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_name = clean_new_name.clone().unwrap_or_else(|| clean_name.clone());
+    if target_name.eq_ignore_ascii_case("unknown") && !clean_name.eq_ignore_ascii_case("unknown") {
+        return Err("Cannot rename a block type to 'unknown'".to_string());
+    }
+
     let (owner, space) = identity_snapshot(&state).await;
     let ts = now_ms();
     let mut cache = load_custom_icons_map(&state.data_dir);
@@ -1037,17 +1046,32 @@ pub async fn update_activity_type(
         let nodes = db
             .list_nodes_by_kind("ActivityType", &space)
             .map_err(|e| e.to_string())?;
-        let existing = nodes
+        if target_name != clean_name && !target_name.eq_ignore_ascii_case(&clean_name) {
+            let clash = nodes.iter().any(|n| {
+                serde_json::from_value::<ActivityTypePayload>(n.payload.clone())
+                    .map(|p| p.name.eq_ignore_ascii_case(&target_name))
+                    .unwrap_or(false)
+            });
+            if clash {
+                return Err(format!(
+                    "Block type '{target_name}' already exists — delete '{clean_name}' with '{target_name}' as inheritor to merge them."
+                ));
+            }
+        }
+
+        let mut matching: Vec<(Node, ActivityTypePayload)> = nodes
             .into_iter()
             .filter_map(|n| {
                 serde_json::from_value::<ActivityTypePayload>(n.payload.clone())
                     .ok()
-                    .filter(|p| p.name == clean_name)
+                    .filter(|p| p.name.eq_ignore_ascii_case(&clean_name))
                     .map(|p| (n, p))
             })
-            .max_by_key(|(n, _)| n.updated_at);
+            .collect();
+        matching.sort_by_key(|(n, _)| std::cmp::Reverse(n.updated_at));
 
-        let (node_id, created_at, mut payload) = match existing {
+        let extra_dups: Vec<String> = matching.iter().skip(1).map(|(n, _)| n.id.clone()).collect();
+        let (node_id, created_at, mut payload) = match matching.into_iter().next() {
             Some((n, p)) => (n.id, n.created_at, p),
             None => (
                 new_uuid_v7(),
@@ -1062,12 +1086,13 @@ pub async fn update_activity_type(
                 },
             ),
         };
+        payload.name = target_name.clone();
 
         if let Some(c) = color_hex.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             payload.color_hex = c;
         }
         if let Some(ref raw_icon) = icon {
-            let clean_icon = sanitize_material_icon(Some(raw_icon.clone()), &clean_name);
+            let clean_icon = sanitize_material_icon(Some(raw_icon.clone()), &target_name);
             payload.icon = Some(clean_icon.clone());
             if let Some(raw_p) = icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let clean_p = sanitize_svg_path_data(raw_p)?;
@@ -1085,7 +1110,9 @@ pub async fn update_activity_type(
             }
         } else {
             if payload.icon.is_none() {
-                payload.icon = Some(kronis_core::ontology::default_icon_for_activity(&clean_name).to_string());
+                payload.icon = Some(
+                    kronis_core::ontology::default_icon_for_activity(&target_name).to_string(),
+                );
             }
             if let Some(raw_p) = icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 payload.icon_path = Some(sanitize_svg_path_data(raw_p)?);
@@ -1107,6 +1134,13 @@ pub async fn update_activity_type(
             payload: serde_json::to_value(&payload).map_err(|e| e.to_string())?,
         };
         db.upsert_node(&node).map_err(|e| e.to_string())?;
+        for dup_id in extra_dups {
+            let _ = db.tombstone_node(&dup_id, ts);
+        }
+        if target_name != clean_name {
+            db.reassign_activity_type_entries(&space, &clean_name, &target_name, ts)
+                .map_err(|e| e.to_string())?;
+        }
         ActivityTypeDto {
             id: node_id,
             label: human_activity_label(&payload.name),
@@ -1126,6 +1160,66 @@ pub async fn update_activity_type(
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(updated_dto)
+}
+
+#[tauri::command]
+pub async fn delete_activity_type(
+    name: String,
+    inheritor: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    crate::security::require_unlocked(&state).await?;
+    let clean_name = name.trim().to_string();
+    let clean_inheritor = inheritor.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("Block type name cannot be empty".to_string());
+    }
+    if clean_inheritor.is_empty() {
+        return Err("A mandatory inheritor block type is required before deleting".to_string());
+    }
+    if clean_name.eq_ignore_ascii_case(&clean_inheritor) {
+        return Err("Inheritor block type must be different from the deleted block type".to_string());
+    }
+    if clean_name.eq_ignore_ascii_case("unknown") {
+        return Err("Built-in fallback type 'unknown' cannot be deleted".to_string());
+    }
+
+    let (_, space) = identity_snapshot(&state).await;
+    let ts = now_ms();
+    let migrated_count = {
+        let db = state.db.lock().await;
+        let nodes = db
+            .list_nodes_by_kind("ActivityType", &space)
+            .map_err(|e| e.to_string())?;
+        let canonical_inheritor = nodes
+            .iter()
+            .filter_map(|n| serde_json::from_value::<ActivityTypePayload>(n.payload.clone()).ok())
+            .find(|p| p.name.eq_ignore_ascii_case(&clean_inheritor))
+            .map(|p| p.name)
+            .ok_or_else(|| format!("Inheritor block type '{clean_inheritor}' not found"))?;
+
+        let migrated = db
+            .reassign_activity_type_entries(&space, &clean_name, &canonical_inheritor, ts)
+            .map_err(|e| e.to_string())?;
+
+        for n in nodes {
+            if let Ok(p) = serde_json::from_value::<ActivityTypePayload>(n.payload)
+                && p.name.eq_ignore_ascii_case(&clean_name)
+            {
+                db.tombstone_node(&n.id, ts).map_err(|e| e.to_string())?;
+            }
+        }
+        migrated
+    };
+
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
+    }
+    let _ = app.emit("kronis-updated", now_ms());
+    Ok(migrated_count)
 }
 
 fn insert_labeled_edge(

@@ -15,7 +15,7 @@ exclude = [
 version = "0.1.1"
 edition = "2024"
 authors = ["Spandan Roy <royspandan1@gmail.com>"]
-license = "MIT"
+license = "BSD-2-Clause"
 
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }

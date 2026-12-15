@@ -226,6 +226,7 @@
       @close="activeModal = null"
       @done="handleAddActivityType"
       @updated="handleUpdateActivityType"
+      @deleted="handleDeleteActivityType"
     />
 
     <split-block-modal
@@ -403,6 +404,7 @@ export default defineComponent({
     },
     async handleUpdateActivityType(payload: {
       name: string;
+      newName?: string;
       colorHex: string;
       icon: string;
       iconPath?: string | null;
@@ -413,10 +415,27 @@ export default defineComponent({
       try {
         await invoke('update_activity_type', {
           name: payload.name,
+          newName: payload.newName ?? null,
           colorHex: payload.colorHex,
           icon: payload.icon,
           iconPath: payload.iconPath ?? null,
           contextGroup: payload.contextGroup,
+        });
+        this.activeModal = null;
+        await this.refreshState();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.busy = false;
+      }
+    },
+    async handleDeleteActivityType(payload: { name: string; inheritor: string }) {
+      this.busy = true;
+      this.errorText = '';
+      try {
+        await invoke('delete_activity_type', {
+          name: payload.name,
+          inheritor: payload.inheritor,
         });
         this.activeModal = null;
         await this.refreshState();

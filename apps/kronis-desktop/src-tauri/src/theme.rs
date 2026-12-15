@@ -53,11 +53,11 @@ fn default_ai_backend() -> String {
 }
 
 pub fn default_system_one_url() -> Option<String> {
-    Some("http://127.0.0.1:8090/v1/systemone".to_string())
+    None
 }
 
 fn default_system_one_model() -> Option<String> {
-    Some("laya-onnx".to_string())
+    Some("laya-onnx-native".to_string())
 }
 
 pub const VALID_WATCH_MENU_MODES: [&str; 3] = ["grid", "wheel", "list"];

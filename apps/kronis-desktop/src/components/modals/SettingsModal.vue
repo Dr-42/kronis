@@ -45,12 +45,12 @@
           />
         </div>
         <div v-if="form.ai_backend === 'system_one_http'" class="form-group">
-          <label for="cfg-sys1-url">System-1 Endpoint URL (Laya / OpenJev)</label>
+          <label for="cfg-sys1-url">Remote System-1 URL (optional — blank uses native Rust Laya)</label>
           <input
             id="cfg-sys1-url"
             type="text"
             v-model="form.system_one_url"
-            placeholder="http://127.0.0.1:8090/v1/systemone"
+            placeholder="Native Rust ONNX (or http://gpu-host:8090/v1/systemone)"
           />
         </div>
         <div v-if="form.ai_backend === 'system_one_http'" class="form-group">
@@ -59,7 +59,7 @@
             id="cfg-sys1-model"
             type="text"
             v-model="form.system_one_model"
-            placeholder="laya-onnx"
+            placeholder="laya-onnx-native"
           />
         </div>
         <div class="form-group">
@@ -269,8 +269,8 @@ export default defineComponent({
         body_weight_kg: 70,
         static_zones: [],
         ai_backend: 'system_one_http',
-        system_one_url: 'http://127.0.0.1:8090/v1/systemone',
-        system_one_model: 'laya-onnx',
+        system_one_url: '',
+        system_one_model: 'laya-onnx-native',
         watch_menu_mode: 'grid',
       } as AppSettingsDto,
       importDir: '',
@@ -422,8 +422,8 @@ export default defineComponent({
       this.form = {
         ...loaded,
         ai_backend: loaded.ai_backend || 'system_one_http',
-        system_one_url: loaded.system_one_url || 'http://127.0.0.1:8090/v1/systemone',
-        system_one_model: loaded.system_one_model || 'laya-onnx',
+        system_one_url: loaded.system_one_url || '',
+        system_one_model: loaded.system_one_model || 'laya-onnx-native',
         watch_menu_mode: loaded.watch_menu_mode || 'grid',
       };
       this.lockState = lock;

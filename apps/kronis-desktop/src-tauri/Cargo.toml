@@ -3,6 +3,7 @@ name = "kronis-desktop"
 version = "0.1.0"
 description = "Kronis Exocortex Desktop & Mobile Client"
 authors = ["Spandan Roy <royspandan1@gmail.com>"]
+license = "BSD-2-Clause"
 edition = "2024"
 default-run = "kronis-desktop"
 

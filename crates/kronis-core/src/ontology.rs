@@ -1,142 +1,195 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::types::{ActivityTypePayload, TypeCategory, TypeRegistryEntry};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const DEFAULT_STARTER_PACK_JSON: &str = include_str!("../presets/default_starter.json");
+const WIZARD_PACKS_JSON: &str = include_str!("../presets/wizard_packs.json");
+const ONTOLOGY_PACK_FILE: &str = "ontology_pack.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MicroLabelSet {
+    #[serde(default)]
     pub hospital: Vec<String>,
+    #[serde(default)]
     pub home: Vec<String>,
+    #[serde(default)]
     pub universal: Vec<String>,
 }
 
-pub fn default_micro_label_sets() -> MicroLabelSet {
-    MicroLabelSet {
-        hospital: [
-            "clinical.rounds",
-            "clinical.opd",
-            "clinical.ot",
-            "clinical.fnac",
-            "clinical.microscopy",
-            "clinical.teaching",
-            "clinical.admin",
-            "study.pathology",
-            "break.rest",
-            "commute",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-        home: [
-            "study.pathology",
-            "study.anki",
-            "reading.physical",
-            "coding",
-            "writing",
-            "workout",
-            "woodworking",
-            "break.meal",
-            "break.rest",
-            "sleep",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-        universal: ["Start", "Stop", "Interrupted", "Wrong label"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivityPackEntry {
+    pub name: String,
+    pub color_hex: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub context_group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExtraNodeKindSpec {
+    pub kind: String,
+    pub color: String,
+    pub icon: String,
+    pub label: String,
+    #[serde(default)]
+    pub payload_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExtraEdgeKindSpec {
+    pub kind: String,
+    pub verb: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OntologyPack {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub activity_types: Vec<ActivityPackEntry>,
+    pub micro_labels: MicroLabelSet,
+    #[serde(default)]
+    pub extra_node_kinds: Vec<ExtraNodeKindSpec>,
+    #[serde(default)]
+    pub extra_edge_kinds: Vec<ExtraEdgeKindSpec>,
+}
+
+pub fn load_default_starter_pack() -> OntologyPack {
+    serde_json::from_str(DEFAULT_STARTER_PACK_JSON)
+        .expect("embedded default_starter.json must be valid OntologyPack JSON")
+}
+
+pub fn load_wizard_packs() -> Vec<OntologyPack> {
+    serde_json::from_str(WIZARD_PACKS_JSON)
+        .expect("embedded wizard_packs.json must be valid OntologyPack array JSON")
+}
+
+pub fn parse_ontology_pack_json(raw: &str) -> std::result::Result<OntologyPack, serde_json::Error> {
+    serde_json::from_str(raw)
+}
+
+pub fn load_ontology_pack_from_dir(data_dir: &Path) -> OntologyPack {
+    let path = data_dir.join(ONTOLOGY_PACK_FILE);
+    if let Ok(raw) = std::fs::read_to_string(path)
+        && let Ok(pack) = parse_ontology_pack_json(&raw)
+    {
+        return pack;
     }
+    load_default_starter_pack()
+}
+
+pub fn save_ontology_pack_to_dir(data_dir: &Path, pack: &OntologyPack) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(ONTOLOGY_PACK_FILE);
+    let tmp = data_dir.join(format!(".{ONTOLOGY_PACK_FILE}.tmp.{}", std::process::id()));
+    let json = serde_json::to_string_pretty(pack).unwrap_or_else(|_| "{}".to_string());
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(tmp, path)
+}
+
+pub fn default_micro_label_sets() -> MicroLabelSet {
+    load_default_starter_pack().micro_labels
+}
+
+pub fn load_micro_label_sets_from_dir(data_dir: &Path) -> MicroLabelSet {
+    load_ontology_pack_from_dir(data_dir).micro_labels
 }
 
 pub fn default_icon_for_activity(name: &str) -> &'static str {
-    match name {
-        "clinical.rounds" => "stethoscope",
-        "clinical.opd" => "hospital-building",
-        "clinical.ot" => "heart-pulse",
-        "clinical.fnac" => "flask",
-        "clinical.microscopy" => "microscope",
-        "clinical.teaching" => "school",
-        "clinical.admin" => "clipboard-check-outline",
-        "clinical.documentation" => "file-document-outline",
-        "study.pathology" => "flask",
-        "study.exam" => "brain",
-        "study.anki" => "notebook",
-        "study.pdf" => "book-open-page-variant",
-        "study.video" => "video",
-        "study.recall" => "lightbulb-outline",
-        "reading.physical" => "book-open-variant",
-        "reading.digital" => "laptop",
-        "reading.fiction" => "book-open-variant",
-        "reading.reference" => "notebook",
-        "coding" => "code-tags",
-        "writing" => "file-document-outline",
-        "email" => "email-outline",
-        "meeting" => "account-group",
-        "admin.general" => "briefcase",
-        "admin.academic" => "school",
-        "break.meal" => "food-apple",
-        "break.rest" => "coffee",
-        "break.walk" => "walk",
-        "commute" => "car",
-        "workout" => "dumbbell",
-        "woodworking" => "hammer-wrench",
-        "sleep" => "sleep",
-        _ => "tag-outline",
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("coding") || lower.contains("code") || lower.contains("debug") {
+        return "code-tags";
     }
+    if lower.starts_with("writ") {
+        return "file-document-outline";
+    }
+    if lower.starts_with("read") || lower.contains("pdf") || lower.contains("book") {
+        return "book-open-page-variant";
+    }
+    if lower.starts_with("study") || lower.contains("exam") {
+        return "school";
+    }
+    if lower.starts_with("focus") || lower.contains("research") {
+        return "brain";
+    }
+    if lower.contains("meet") || lower.contains("conference") {
+        return "account-group";
+    }
+    if lower.contains("email") || lower.contains("mail") {
+        return "email-outline";
+    }
+    if lower.starts_with("admin") {
+        return "briefcase";
+    }
+    if lower.contains("meal") || lower.contains("food") || lower.contains("lunch") || lower.contains("dinner") {
+        return "food-apple";
+    }
+    if lower.contains("rest") || lower.contains("coffee") || lower.contains("break") {
+        return "coffee";
+    }
+    if lower.contains("walk") {
+        return "walk";
+    }
+    if lower.contains("commut") || lower.contains("drive") || lower.contains("transit") {
+        return "car";
+    }
+    if lower.contains("workout") || lower.contains("run") || lower.contains("gym") {
+        return "dumbbell";
+    }
+    if lower.contains("sleep") || lower.contains("nap") {
+        return "sleep";
+    }
+    if lower.contains("chore") || lower.contains("home") {
+        return "home-variant";
+    }
+    if lower.contains("microscop") || lower.contains("lab") {
+        return "microscope";
+    }
+    if lower.starts_with("clinical") {
+        return "stethoscope";
+    }
+    "tag-outline"
 }
 
-pub fn day_one_activity_types() -> Vec<ActivityTypePayload> {
-    let entries = [
-        ("clinical.rounds", "Rounds", "#ef4444", Some("clinical"), Some("hospital")),
-        ("clinical.opd", "OPD", "#f97316", Some("clinical"), Some("hospital")),
-        ("clinical.ot", "OT", "#dc2626", Some("clinical"), Some("hospital")),
-        ("clinical.fnac", "FNAC", "#e11d48", Some("clinical"), Some("hospital")),
-        ("clinical.microscopy", "Microscope", "#b0483d", Some("clinical"), Some("hospital")),
-        ("clinical.teaching", "Teaching", "#fb7185", Some("clinical"), Some("hospital")),
-        ("clinical.admin", "Clinical Admin", "#f59e0b", Some("clinical"), Some("hospital")),
-        ("clinical.documentation", "Documentation", "#d97706", Some("clinical"), Some("hospital")),
-        ("study.pathology", "Pathology Study", "#6c63ff", Some("study"), Some("home")),
-        ("study.exam", "Exam Prep", "#818cf8", Some("study"), Some("home")),
-        ("study.anki", "Anki", "#4f46e5", Some("study"), Some("home")),
-        ("study.pdf", "PDF Reading", "#6366f1", Some("study"), Some("home")),
-        ("study.video", "Lecture Video", "#8b5cf6", Some("study"), Some("home")),
-        ("study.recall", "Active Recall", "#a855f7", Some("study"), Some("home")),
-        ("reading.physical", "Physical Book", "#c084fc", Some("reading"), Some("home")),
-        ("reading.digital", "Digital Reading", "#a78bfa", Some("reading"), Some("home")),
-        ("reading.fiction", "Fiction", "#d946ef", Some("reading"), Some("home")),
-        ("reading.reference", "Reference", "#9333ea", Some("reading"), Some("home")),
-        ("coding", "Coding", "#22c55e", Some("craft"), Some("home")),
-        ("writing", "Writing", "#10b981", Some("craft"), Some("home")),
-        ("email", "Email", "#14b8a6", Some("admin"), None),
-        ("meeting", "Meeting", "#06b6d4", Some("admin"), None),
-        ("admin.general", "Admin", "#0ea5e9", Some("admin"), None),
-        ("admin.academic", "Academic Admin", "#38bdf8", Some("admin"), None),
-        ("break.meal", "Meal", "#eab308", Some("break"), None),
-        ("break.rest", "Rest", "#84cc16", Some("break"), None),
-        ("break.walk", "Walk", "#4ade80", Some("break"), None),
-        ("commute", "Commute", "#64748b", Some("transit"), None),
-        ("workout", "Workout", "#16a34a", Some("fitness"), Some("home")),
-        ("woodworking", "Woodworking", "#b45309", Some("craft"), Some("home")),
-        ("sleep", "Sleep", "#1e3a8a", Some("rest"), Some("home")),
-        ("unknown", "Unknown", "#475569", None, None),
-    ];
-
-    entries
-        .into_iter()
-        .map(|(id, _label, color, parent, ctx)| ActivityTypePayload {
-            name: id.to_string(),
-            color_hex: color.to_string(),
-            icon: Some(default_icon_for_activity(id).to_string()),
-            icon_path: None,
-            parent: parent.map(str::to_string),
-            context_group: ctx.map(str::to_string),
+pub fn pack_activity_types(pack: &OntologyPack) -> Vec<ActivityTypePayload> {
+    pack.activity_types
+        .iter()
+        .map(|entry| ActivityTypePayload {
+            name: entry.name.clone(),
+            color_hex: entry.color_hex.clone(),
+            icon: entry
+                .icon
+                .clone()
+                .or_else(|| Some(default_icon_for_activity(&entry.name).to_string())),
+            icon_path: entry.icon_path.clone(),
+            parent: entry.parent.clone(),
+            context_group: entry.context_group.clone(),
         })
         .collect()
 }
 
-pub fn day_one_registry_entries(owner: &str, space: &str, ts_ms: i64) -> Vec<TypeRegistryEntry> {
-    let node_kinds = [
+pub fn day_one_activity_types() -> Vec<ActivityTypePayload> {
+    pack_activity_types(&load_default_starter_pack())
+}
+
+pub fn pack_registry_entries(
+    pack: &OntologyPack,
+    owner: &str,
+    space: &str,
+    ts_ms: i64,
+) -> Vec<TypeRegistryEntry> {
+    let base_node_kinds = [
         ("Person", "#6c63ff", "user", "Person", json!({"type": "object", "properties": {"handle": {"type": "string"}, "display_name": {"type": "string"}, "pubkey": {"type": "string"}}})),
         ("Device", "#06b6d4", "watch", "Device", json!({"type": "object", "properties": {"device_id": {"type": "string"}, "device_kind": {"type": "string"}, "pubkey_fingerprint": {"type": "string"}}})),
         ("DevicePresence", "#22d3ee", "radio", "Device Presence", json!({"type": "object", "properties": {"device_id": {"type": "string"}, "device_name": {"type": "string"}, "device_kind": {"type": "string"}, "last_active_ms": {"type": "integer"}}})),
@@ -160,11 +213,9 @@ pub fn day_one_registry_entries(owner: &str, space: &str, ts_ms: i64) -> Vec<Typ
         ("DailyHealthSummary", "#10b981", "heart", "Daily Health", json!({"type": "object"})),
         ("WorkoutSession", "#16a34a", "activity", "Workout Session", json!({"type": "object"})),
         ("WorkoutRoute", "#0ea5e9", "map", "Workout Route", json!({"type": "object"})),
-        ("pathology.case", "#b0483d", "microscope", "Pathology Case", json!({"type": "object", "properties": {"title": {"type": "string"}, "organ": {"type": "string"}, "exam_relevance": {"type": "integer", "minimum": 0, "maximum": 5}}, "required": ["title"]})),
-        ("exam.topic", "#6c63ff", "award", "Exam Topic", json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]})),
     ];
 
-    let edge_kinds = [
+    let base_edge_kinds = [
         ("owns", "owns", "#6c63ff"),
         ("belongs_to", "belongs to", "#64748b"),
         ("member_of", "member of", "#22c55e"),
@@ -184,11 +235,15 @@ pub fn day_one_registry_entries(owner: &str, space: &str, ts_ms: i64) -> Vec<Typ
         ("shared_with", "shared with", "#22c55e"),
         ("tracks_workout", "tracks workout", "#16a34a"),
         ("route_of", "route of", "#0ea5e9"),
-        ("appears_in_exam", "appears in", "#7aa2f7"),
     ];
 
-    let mut out = Vec::with_capacity(node_kinds.len() + edge_kinds.len());
-    for (kind, color, icon, label, schema) in node_kinds {
+    let mut out = Vec::with_capacity(
+        base_node_kinds.len()
+            + pack.extra_node_kinds.len()
+            + base_edge_kinds.len()
+            + pack.extra_edge_kinds.len(),
+    );
+    for (kind, color, icon, label, schema) in base_node_kinds {
         out.push(TypeRegistryEntry {
             kind: kind.to_string(),
             category: TypeCategory::Node,
@@ -202,7 +257,25 @@ pub fn day_one_registry_entries(owner: &str, space: &str, ts_ms: i64) -> Vec<Typ
             deleted: false,
         });
     }
-    for (kind, verb, color) in edge_kinds {
+    for spec in &pack.extra_node_kinds {
+        out.push(TypeRegistryEntry {
+            kind: spec.kind.clone(),
+            category: TypeCategory::Node,
+            version: 1,
+            payload_schema: if spec.payload_schema.is_null() {
+                json!({ "type": "object" })
+            } else {
+                spec.payload_schema.clone()
+            },
+            constraints: json!({}),
+            ui: json!({ "color": spec.color, "icon": spec.icon, "label": spec.label }),
+            space: space.to_string(),
+            owner: owner.to_string(),
+            updated_at: ts_ms,
+            deleted: false,
+        });
+    }
+    for (kind, verb, color) in base_edge_kinds {
         out.push(TypeRegistryEntry {
             kind: kind.to_string(),
             category: TypeCategory::Edge,
@@ -216,5 +289,23 @@ pub fn day_one_registry_entries(owner: &str, space: &str, ts_ms: i64) -> Vec<Typ
             deleted: false,
         });
     }
+    for spec in &pack.extra_edge_kinds {
+        out.push(TypeRegistryEntry {
+            kind: spec.kind.clone(),
+            category: TypeCategory::Edge,
+            version: 1,
+            payload_schema: json!({ "type": "object" }),
+            constraints: json!({}),
+            ui: json!({ "verb": spec.verb, "color": spec.color }),
+            space: space.to_string(),
+            owner: owner.to_string(),
+            updated_at: ts_ms,
+            deleted: false,
+        });
+    }
     out
+}
+
+pub fn day_one_registry_entries(owner: &str, space: &str, ts_ms: i64) -> Vec<TypeRegistryEntry> {
+    pack_registry_entries(&load_default_starter_pack(), owner, space, ts_ms)
 }

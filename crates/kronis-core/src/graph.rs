@@ -5,7 +5,10 @@ use serde_json::Value;
 
 use crate::{
     error::{KronisError, Result},
-    ontology::{day_one_activity_types, day_one_registry_entries},
+    ontology::{
+        day_one_activity_types, day_one_registry_entries, load_default_starter_pack,
+        pack_activity_types, pack_registry_entries, OntologyPack,
+    },
     schema::{enable_crr, load_crsqlite, resolve_crsqlite_path, KERNEL_DDL},
     types::{now_ms, CrrChange, Edge, Node, TypeCategory, TypeRegistryEntry},
 };
@@ -54,14 +57,20 @@ impl KronisDb {
     }
 
     pub fn seed_day_one(&self, owner: &str, space: &str) -> Result<()> {
+        let _ = day_one_registry_entries;
+        let _ = day_one_activity_types;
+        self.seed_day_one_from_pack(owner, space, &load_default_starter_pack())
+    }
+
+    pub fn seed_day_one_from_pack(&self, owner: &str, space: &str, pack: &OntologyPack) -> Result<()> {
         let ts = now_ms();
-        for entry in day_one_registry_entries(owner, space, ts) {
+        for entry in pack_registry_entries(pack, owner, space, ts) {
             self.upsert_registry_entry_if_absent(&entry)?;
         }
 
         let existing_types = self.list_nodes_by_kind("ActivityType", space)?;
         if existing_types.is_empty() {
-            for act in day_one_activity_types() {
+            for act in pack_activity_types(pack) {
                 let node = Node {
                     id: format!("acttype:{space}:{}", act.name),
                     kind: "ActivityType".to_string(),
@@ -548,29 +557,43 @@ mod tests {
     #[test]
     fn kernel_crud_and_seed() {
         let db = KronisDb::open_in_memory().expect("open memory db");
-        db.seed_day_one("dr42", "private").expect("seed");
+        db.seed_day_one("user1", "private").expect("seed");
 
         let types = db
             .list_nodes_by_kind("ActivityType", "private")
             .expect("list activity types");
-        assert!(types.len() >= 20);
+        assert!(types.len() >= 12);
 
         let reg = db
             .list_registry_entries("private")
             .expect("list registry entries");
-        assert!(reg.iter().any(|r| r.kind == "pathology.case"));
-        assert!(reg.iter().any(|r| r.kind == "appears_in_exam"));
+        assert!(reg.iter().any(|r| r.kind == "TimeBlock"));
+        assert!(reg.iter().any(|r| r.kind == "Task"));
+
+        // Verify optional wizard domain pack seeding works from JSON.
+        let medical_pack = crate::ontology::load_wizard_packs()
+            .into_iter()
+            .find(|p| p.id == "clinical_medical")
+            .expect("clinical pack");
+        let med_db = KronisDb::open_in_memory().expect("open med db");
+        med_db
+            .seed_day_one_from_pack("user2", "private", &medical_pack)
+            .expect("seed medical pack");
+        let med_reg = med_db
+            .list_registry_entries("private")
+            .expect("med registry");
+        assert!(med_reg.iter().any(|r| r.kind == "clinical.case"));
 
         let id = new_uuid_v7();
         let node = Node {
             id: id.clone(),
-            kind: "pathology.case".to_string(),
+            kind: "Task".to_string(),
             space: "private".to_string(),
-            owner: "dr42".to_string(),
+            owner: "user1".to_string(),
             created_at: 1000,
             updated_at: 1000,
             deleted: false,
-            payload: json!({"title": "FNAC thyroid", "exam_relevance": 5}),
+            payload: json!({"title": "Prepare presentation", "status": "open"}),
         };
         db.upsert_node(&node).expect("upsert node");
         assert!(db.get_node(&id).expect("get node").is_some());

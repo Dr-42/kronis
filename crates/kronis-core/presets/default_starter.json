@@ -1,0 +1,30 @@
+{
+  "id": "general",
+  "name": "General Productivity",
+  "description": "Balanced everyday starter blocks for focus, breaks, errands, movement, and sleep.",
+  "activity_types": [
+    { "name": "focus", "color_hex": "#6c63ff", "icon": "brain", "parent": "work", "context_group": "work" },
+    { "name": "coding", "color_hex": "#22c55e", "icon": "code-tags", "parent": "work", "context_group": "work" },
+    { "name": "writing", "color_hex": "#10b981", "icon": "file-document-outline", "parent": "work", "context_group": "work" },
+    { "name": "reading", "color_hex": "#a78bfa", "icon": "book-open-page-variant", "parent": "study", "context_group": "home" },
+    { "name": "study", "color_hex": "#6366f1", "icon": "school", "parent": "study", "context_group": "home" },
+    { "name": "meeting", "color_hex": "#06b6d4", "icon": "account-group", "parent": "work", "context_group": "work" },
+    { "name": "email", "color_hex": "#14b8a6", "icon": "email-outline", "parent": "admin", "context_group": null },
+    { "name": "admin", "color_hex": "#0ea5e9", "icon": "briefcase", "parent": "admin", "context_group": null },
+    { "name": "chores", "color_hex": "#34d399", "icon": "home-variant", "parent": "home", "context_group": "home" },
+    { "name": "break.meal", "color_hex": "#eab308", "icon": "food-apple", "parent": "break", "context_group": null },
+    { "name": "break.rest", "color_hex": "#84cc16", "icon": "coffee", "parent": "break", "context_group": null },
+    { "name": "break.walk", "color_hex": "#4ade80", "icon": "walk", "parent": "break", "context_group": null },
+    { "name": "commute", "color_hex": "#64748b", "icon": "car", "parent": "transit", "context_group": null },
+    { "name": "workout", "color_hex": "#16a34a", "icon": "dumbbell", "parent": "fitness", "context_group": "home" },
+    { "name": "sleep", "color_hex": "#1e3a8a", "icon": "sleep", "parent": "rest", "context_group": "home" },
+    { "name": "unknown", "color_hex": "#475569", "icon": "tag-outline", "parent": null, "context_group": null }
+  ],
+  "micro_labels": {
+    "hospital": ["focus", "meeting", "admin", "reading", "break.rest", "commute"],
+    "home": ["focus", "reading", "writing", "chores", "workout", "break.meal", "break.rest", "sleep"],
+    "universal": ["Start", "Stop", "Interrupted", "Wrong label"]
+  },
+  "extra_node_kinds": [],
+  "extra_edge_kinds": []
+}

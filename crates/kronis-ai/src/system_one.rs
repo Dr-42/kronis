@@ -6,7 +6,10 @@ use kronis_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::fusion::{fuse_evidence, ContextSignals, FusionCandidate, MotionPattern};
+use crate::fusion::{
+    default_fusion_rules, fuse_evidence_with_rules, ContextSignals, FusionCandidate, FusionRuleSet,
+    MotionPattern,
+};
 use crate::pattern::PatternSnapshot;
 use crate::scorer::DecisionScorer;
 
@@ -217,12 +220,30 @@ pub fn build_system_one_request(
     }
 }
 
-/// Fuses Stage-1 pattern matches, rule-based contextual fusion, and an optional external
-/// FOSS System-1 response through `DecisionScorer` negative-feedback calibration.
 pub fn score_decision_candidates(
     snapshot: &PatternSnapshot,
     features: &crate::features::FeatureVector,
     ctx: &ContextSignals,
+    external_response: Option<&SystemOneDecisionResponse>,
+    scorer: &DecisionScorer,
+    recently_rejected: &HashSet<String>,
+) -> InferencePayload {
+    score_decision_candidates_with_rules(
+        snapshot,
+        features,
+        ctx,
+        &default_fusion_rules(),
+        external_response,
+        scorer,
+        recently_rejected,
+    )
+}
+
+pub fn score_decision_candidates_with_rules(
+    snapshot: &PatternSnapshot,
+    features: &crate::features::FeatureVector,
+    ctx: &ContextSignals,
+    fusion_rules: &FusionRuleSet,
     external_response: Option<&SystemOneDecisionResponse>,
     scorer: &DecisionScorer,
     recently_rejected: &HashSet<String>,
@@ -243,8 +264,8 @@ pub fn score_decision_candidates(
         );
     }
 
-    // 2. Merge deterministic context rules so cold-start works before habit samples accumulate.
-    for rule_cand in fuse_evidence(features, ctx) {
+    // 2. Merge JSON-driven context rules so cold-start works before habit samples accumulate.
+    for rule_cand in fuse_evidence_with_rules(features, ctx, fusion_rules) {
         let key = rule_cand.label.to_ascii_lowercase();
         let mut ev = rule_cand.evidence.clone();
         let cluster_tag = format!("cluster:{}", snapshot.cluster.cluster_id);

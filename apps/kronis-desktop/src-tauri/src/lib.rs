@@ -270,6 +270,7 @@ pub fn run() {
             commands::adjust_timeblock,
             commands::add_activity_type,
             commands::update_activity_type,
+            commands::delete_activity_type,
             commands::list_cached_material_icons,
             commands::fetch_material_icon_from_web,
             commands::record_micro_label,

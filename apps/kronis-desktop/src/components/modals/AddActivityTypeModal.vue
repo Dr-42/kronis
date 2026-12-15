@@ -3,7 +3,7 @@
     <div class="modal-box">
       <div class="at-header">
         <h2 class="modal-title" style="margin: 0">
-          {{ mode === 'create' ? 'Add Activity Type' : 'Customize Activity Type' }}
+          {{ mode === 'create' ? 'Add Activity Type' : 'Edit Block Type' }}
         </h2>
         <div class="mode-pills" v-if="activityTypes.length > 0">
           <button
@@ -20,7 +20,7 @@
             :class="mode === 'edit' ? 'btn-primary' : ''"
             @click="switchMode('edit')"
           >
-            Assign Icon
+            Edit / Fix Typo
           </button>
         </div>
       </div>
@@ -33,19 +33,31 @@
             type="text"
             v-model="name"
             required
-            placeholder="e.g. clinical.autopsy or study.hematology"
+            placeholder="e.g. research or study.notes"
           />
         </div>
 
-        <div v-else class="form-group">
-          <label for="at-existing">Select Existing Blocktype</label>
-          <custom-dropdown
-            id="at-existing"
-            v-model="selectedExistingName"
-            :options="existingTypeOptions"
-            @update:modelValue="loadExistingFields"
-          />
-        </div>
+        <template v-else>
+          <div class="form-group">
+            <label for="at-existing">Select Existing Blocktype</label>
+            <custom-dropdown
+              id="at-existing"
+              v-model="selectedExistingName"
+              :options="existingTypeOptions"
+              @update:modelValue="loadExistingFields"
+            />
+          </div>
+          <div class="form-group">
+            <label for="at-rename">Rename Blocktype Identifier</label>
+            <input
+              id="at-rename"
+              type="text"
+              v-model="editName"
+              required
+              placeholder="e.g. rename typo like Cores -> Chores"
+            />
+          </div>
+        </template>
 
         <div class="form-group">
           <div class="icon-label-row">
@@ -155,14 +167,52 @@
           />
         </div>
 
+        <div
+          v-if="mode === 'edit' && selectedExistingName && selectedExistingName.toLowerCase() !== 'unknown' && inheritorOptions.length > 0"
+          class="danger-zone"
+        >
+          <div class="danger-header">
+            <span>Delete &amp; Reassign Entries</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              @click="showDeleteBox = !showDeleteBox"
+            >
+              {{ showDeleteBox ? 'Hide' : 'Delete Type…' }}
+            </button>
+          </div>
+          <div v-if="showDeleteBox" class="danger-body">
+            <p class="danger-hint">
+              Mandatory: select an inheritor blocktype to receive all historical blocks, labels, and inferences from
+              <code>{{ selectedExistingName }}</code>.
+            </p>
+            <div class="form-group" style="margin-bottom: 0.45rem">
+              <label for="at-inheritor">Inheritor Blocktype (Required)</label>
+              <custom-dropdown
+                id="at-inheritor"
+                v-model="inheritorName"
+                :options="inheritorOptions"
+              />
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger"
+              :disabled="!inheritorName || inheritorName.toLowerCase() === selectedExistingName.toLowerCase()"
+              @click="confirmDelete"
+            >
+              Delete "{{ selectedExistingName }}" → Inherit into "{{ inheritorName || 'Select' }}"
+            </button>
+          </div>
+        </div>
+
         <div class="modal-actions">
           <button type="button" class="btn" @click="$emit('close')">Cancel</button>
           <button
             type="submit"
             class="btn btn-primary"
-            :disabled="mode === 'create' ? !name.trim() : !selectedExistingName"
+            :disabled="mode === 'create' ? !name.trim() : (!selectedExistingName || !editName.trim())"
           >
-            {{ mode === 'create' ? 'Create Type' : 'Save Icon & Color' }}
+            {{ mode === 'create' ? 'Create Type' : 'Save Changes' }}
           </button>
         </div>
       </form>
@@ -192,12 +242,15 @@ export default defineComponent({
       default: () => [],
     },
   },
-  emits: ['close', 'done', 'updated'],
+  emits: ['close', 'done', 'updated', 'deleted'],
   data() {
     return {
       mode: 'create' as 'create' | 'edit',
       name: '',
+      editName: '',
       selectedExistingName: '',
+      showDeleteBox: false,
+      inheritorName: '',
       colorHex: '#6c63ff',
       icon: 'tag-outline',
       iconPath: '',
@@ -236,6 +289,16 @@ export default defineComponent({
         label: t.label,
         meta: t.icon || activityIcon(this.activityTypes, t.name),
       }));
+    },
+    inheritorOptions(): DropdownOption[] {
+      const sel = this.selectedExistingName.trim().toLowerCase();
+      return this.activityTypes
+        .filter((t) => t.name.trim().toLowerCase() !== sel)
+        .map((t) => ({
+          value: t.name,
+          label: t.label,
+          meta: t.icon || activityIcon(this.activityTypes, t.name),
+        }));
     },
     mergedIconOptions(): IconGridItem[] {
       const q = this.iconSearch.trim().toLowerCase().replace(/\s+/g, '-');
@@ -335,6 +398,7 @@ export default defineComponent({
     switchMode(next: 'create' | 'edit') {
       this.mode = next;
       this.webError = '';
+      this.showDeleteBox = false;
       if (next === 'edit') {
         if (!this.selectedExistingName && this.activityTypes.length > 0) {
           this.selectedExistingName = this.activityTypes[0].name;
@@ -342,6 +406,8 @@ export default defineComponent({
         this.loadExistingFields(this.selectedExistingName);
       } else {
         this.name = '';
+        this.editName = '';
+        this.inheritorName = '';
         this.colorHex = '#6c63ff';
         this.icon = 'tag-outline';
         this.iconPath = '';
@@ -351,10 +417,17 @@ export default defineComponent({
     loadExistingFields(typeName: string) {
       const found = this.activityTypes.find((t) => t.name === typeName);
       if (!found) return;
+      this.editName = found.name;
       this.colorHex = found.color_hex || '#6c63ff';
       this.icon = found.icon || activityIcon(this.activityTypes, found.name);
       this.iconPath = found.icon_path || '';
       this.contextGroup = found.context_group || '';
+      if (!this.inheritorName || this.inheritorName.toLowerCase() === found.name.toLowerCase()) {
+        const firstAlt = this.activityTypes.find(
+          (t) => t.name.toLowerCase() !== found.name.toLowerCase()
+        );
+        this.inheritorName = firstAlt ? firstAlt.name : '';
+      }
     },
     selectIconOption(opt: IconGridItem) {
       this.icon = opt.id;
@@ -389,9 +462,10 @@ export default defineComponent({
         if (!ok) return;
       }
       if (this.mode === 'edit') {
-        if (!this.selectedExistingName) return;
+        if (!this.selectedExistingName || !this.editName.trim()) return;
         this.$emit('updated', {
           name: this.selectedExistingName,
+          newName: this.editName.trim(),
           colorHex: this.colorHex,
           icon: this.icon,
           iconPath: this.iconPath || null,
@@ -407,6 +481,14 @@ export default defineComponent({
         icon: this.icon,
         iconPath: this.iconPath || null,
         contextGroup: this.contextGroup || null,
+      });
+    },
+    confirmDelete() {
+      if (!this.selectedExistingName || !this.inheritorName) return;
+      if (this.inheritorName.toLowerCase() === this.selectedExistingName.toLowerCase()) return;
+      this.$emit('deleted', {
+        name: this.selectedExistingName,
+        inheritor: this.inheritorName,
       });
     },
   },
@@ -579,5 +661,44 @@ export default defineComponent({
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.25);
   cursor: pointer;
+}
+
+.danger-zone {
+  margin-top: 0.75rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.danger-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.danger-body {
+  margin-top: 0.55rem;
+}
+
+.danger-hint {
+  margin: 0 0 0.45rem;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.btn-danger {
+  width: 100%;
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+
+.btn-danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

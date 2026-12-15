@@ -607,6 +607,82 @@ impl KronisDb {
         Ok(true)
     }
 
+    /// Reassigns all non-deleted TimeBlock, MicroLabel, ActivityInference, and WorkoutSession
+    /// entries from `old_name` (case-insensitive) to `new_name`, then coalesces adjacent
+    /// identical blocks cleanly for CRDT replication.
+    pub fn reassign_activity_type_entries(
+        &self,
+        space: &str,
+        old_name: &str,
+        new_name: &str,
+        ts_ms: i64,
+    ) -> Result<usize> {
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        if old_trimmed.is_empty() || new_trimmed.is_empty() {
+            return Err(KronisError::Validation(
+                "old_name and new_name cannot be empty".into(),
+            ));
+        }
+
+        let mut updated = 0usize;
+        for mut node in self.list_nodes_by_kind("TimeBlock", space)? {
+            if let Ok(mut p) = serde_json::from_value::<TimeBlockPayload>(node.payload.clone())
+                && p.activity_type.eq_ignore_ascii_case(old_trimmed)
+            {
+                if p.title.eq_ignore_ascii_case(old_trimmed) {
+                    p.title = new_trimmed.to_string();
+                }
+                p.activity_type = new_trimmed.to_string();
+                node.updated_at = ts_ms;
+                node.payload = serde_json::to_value(&p)?;
+                self.upsert_node(&node)?;
+                updated += 1;
+            }
+        }
+        for mut node in self.list_nodes_by_kind("MicroLabel", space)? {
+            if let Ok(mut p) =
+                serde_json::from_value::<crate::types::MicroLabelPayload>(node.payload.clone())
+                && p.label.eq_ignore_ascii_case(old_trimmed)
+            {
+                p.label = new_trimmed.to_string();
+                node.updated_at = ts_ms;
+                node.payload = serde_json::to_value(&p)?;
+                self.upsert_node(&node)?;
+                updated += 1;
+            }
+        }
+        for mut node in self.list_nodes_by_kind("ActivityInference", space)? {
+            if let Ok(mut p) =
+                serde_json::from_value::<crate::types::InferencePayload>(node.payload.clone())
+                && p.label.eq_ignore_ascii_case(old_trimmed)
+            {
+                p.label = new_trimmed.to_string();
+                node.updated_at = ts_ms;
+                node.payload = serde_json::to_value(&p)?;
+                self.upsert_node(&node)?;
+                updated += 1;
+            }
+        }
+        for mut node in self.list_nodes_by_kind("WorkoutSession", space)? {
+            if let Ok(mut p) =
+                serde_json::from_value::<crate::types::WorkoutSessionPayload>(node.payload.clone())
+                && p.activity_type.eq_ignore_ascii_case(old_trimmed)
+            {
+                p.activity_type = new_trimmed.to_string();
+                node.updated_at = ts_ms;
+                node.payload = serde_json::to_value(&p)?;
+                self.upsert_node(&node)?;
+                updated += 1;
+            }
+        }
+
+        if updated > 0 {
+            let _ = self.merge_adjacent_same_type_blocks(space, 60_000);
+        }
+        Ok(updated)
+    }
+
     pub fn compute_analysis(
         &self,
         start_ms: i64,
@@ -948,5 +1024,34 @@ mod tests {
         assert_eq!(all[2].payload.end_ms, Some(t_phone));
         assert_eq!(all[3].payload.activity_type, "coding");
         assert!(all[3].payload.end_ms.is_none());
+    }
+
+    #[test]
+    fn reassign_activity_type_entries_migrates_blocks_labels_and_coalesces() {
+        let db = KronisDb::open_in_memory().expect("open");
+        db.seed_day_one("user1", "private").expect("seed");
+        let t0 = 1_797_300_000_000i64;
+        let t1 = t0 + 600_000;
+        let t2 = t1 + 600_000;
+        db.start_or_switch_timeblock("user1", "private", t0, "chores", "Chores", "manual", vec![])
+            .expect("chores");
+        db.start_or_switch_timeblock("user1", "private", t1, "Cores", "Cores", "manual", vec![])
+            .expect("typo");
+        db.start_or_switch_timeblock("user1", "private", t2, "focus", "Focus", "manual", vec![])
+            .expect("focus");
+
+        let moved = db
+            .reassign_activity_type_entries("private", "Cores", "chores", t2 + 1000)
+            .expect("reassign");
+        assert_eq!(moved, 1);
+
+        let all = db
+            .query_timeblocks_overlapping(t0, t2 + 600_000, "private")
+            .expect("query");
+        // Adjacent chores + migrated Cores should coalesce cleanly into 1 chores + 1 focus block.
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].payload.activity_type, "chores");
+        assert_eq!(all[0].payload.end_ms, Some(t2));
+        assert_eq!(all[1].payload.activity_type, "focus");
     }
 }

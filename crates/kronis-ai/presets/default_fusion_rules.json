@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "rule.workout.high_exertion",
+      "label": "workout",
+      "confidence": 0.95,
+      "motion": ["high_exertion"],
+      "accel_std_min": 1.2,
+      "hr_min": 115.0,
+      "evidence": ["motion:high", "hr:elevated"]
+    },
+    {
+      "id": "rule.coding.ide.typing",
+      "label": "coding",
+      "confidence": 0.91,
+      "motion": ["typing_like"],
+      "app_contains": ["code", "vscode", "neovim", "nvim", "vim", "rustrover", "zed", "emacs", "helix", "antigravity"],
+      "app_excludes": ["reader", "browser", "gaming", "anki"],
+      "digital_absent": false
+    },
+    {
+      "id": "rule.coding.ide",
+      "label": "coding",
+      "confidence": 0.78,
+      "app_contains": ["code", "vscode", "neovim", "nvim", "vim", "rustrover", "zed", "emacs", "helix", "antigravity"],
+      "app_excludes": ["reader", "browser", "gaming", "anki"],
+      "digital_absent": false
+    },
+    {
+      "id": "rule.study.flashcards",
+      "label": "study",
+      "confidence": 0.90,
+      "app_contains": ["anki"],
+      "digital_absent": false
+    },
+    {
+      "id": "rule.reading.reader",
+      "label": "reading",
+      "confidence": 0.84,
+      "app_contains": ["pdf_reader", "study_reader", "okular", "zathura", "evince", "xreader", "calibre"],
+      "digital_absent": false
+    },
+    {
+      "id": "rule.reading.browser.day",
+      "label": "reading",
+      "confidence": 0.62,
+      "app_contains": ["browser", "firefox", "chromium", "chrome", "brave", "zen-bin", "librewolf"],
+      "digital_absent": false,
+      "is_night": false
+    },
+    {
+      "id": "rule.break.browser.night",
+      "label": "break.rest",
+      "confidence": 0.54,
+      "app_contains": ["browser", "firefox", "chromium", "chrome", "brave", "zen-bin", "librewolf"],
+      "digital_absent": false,
+      "is_night": true
+    },
+    {
+      "id": "rule.sleep.night",
+      "label": "sleep",
+      "confidence": 0.78,
+      "digital_absent": true,
+      "is_night": true,
+      "accel_std_max": 0.05,
+      "hr_min": 30.0,
+      "hr_max": 62.0,
+      "fallback_only": true,
+      "evidence": ["motion:minimal", "circadian:night"]
+    },
+    {
+      "id": "rule.walk.break",
+      "label": "break.walk",
+      "confidence": 0.68,
+      "motion": ["walking"],
+      "digital_absent": true,
+      "fallback_only": true
+    }
+  ]
+}
