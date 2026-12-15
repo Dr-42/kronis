@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
 
 use kronis_ai::resolve_laya_model_dir;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
+#[cfg(not(target_os = "android"))]
+use tauri::Emitter;
 
 use crate::theme::load_settings_file;
 
@@ -13,12 +16,105 @@ const LAYA_ESTIMATED_BYTES: u64 = 1_610_000_000;
 
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_os = "android"))]
 struct DownloadGuard;
 
+#[cfg(not(target_os = "android"))]
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
         DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
+}
+
+#[cfg(not(target_os = "android"))]
+static ONESHOT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(not(target_os = "android"))]
+pub fn parse_laya_oneshot_args() -> Option<Option<PathBuf>> {
+    let mut args = std::env::args().skip(1);
+    let mut is_oneshot = false;
+    let mut data_dir: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        if arg == "--laya-oneshot" {
+            is_oneshot = true;
+        } else if arg == "--data-dir" {
+            if let Some(val) = args.next() {
+                data_dir = Some(PathBuf::from(val));
+            }
+        }
+    }
+    if is_oneshot {
+        Some(data_dir)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn run_laya_oneshot_stdio(data_dir: &Path) -> i32 {
+    use std::io::Read;
+    let mut raw = String::new();
+    if std::io::stdin().read_to_string(&mut raw).is_err() {
+        return 1;
+    }
+    let Ok(req) =
+        serde_json::from_str::<kronis_ai::system_one::SystemOneDecisionRequest>(&raw)
+    else {
+        return 1;
+    };
+    let Some(engine) = kronis_ai::NativeLayaEngine::try_load_default(Some(data_dir)) else {
+        return 2;
+    };
+    let Ok(resp) = engine.decide(&req) else {
+        return 1;
+    };
+    if serde_json::to_writer(std::io::stdout(), &resp).is_err() {
+        return 1;
+    }
+    0
+}
+
+#[cfg(not(target_os = "android"))]
+pub async fn evaluate_laya_oneshot(
+    data_dir: &Path,
+    req: &kronis_ai::system_one::SystemOneDecisionRequest,
+) -> Option<kronis_ai::system_one::SystemOneDecisionResponse> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    if resolve_laya_model_dir(Some(data_dir)).is_none()
+        || kronis_ai::laya_native::resolve_onnxruntime_dylib_path(Some(data_dir)).is_none()
+    {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let payload = serde_json::to_vec(req).ok()?;
+    let _guard = ONESHOT_LOCK.lock().await;
+
+    let mut child = tokio::process::Command::new(exe)
+        .arg("--laya-oneshot")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +135,7 @@ pub struct AiRuntimeStatusDto {
     pub system_one_url: String,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayaDownloadProgressDto {
     pub file: String,

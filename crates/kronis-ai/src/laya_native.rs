@@ -128,6 +128,10 @@ impl NativeLayaEngine {
             .map_err(|e| AiError::InvalidConfig(format!("ort session builder: {e}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| AiError::InvalidConfig(format!("ort opt level: {e}")))?
+            .with_memory_pattern(false)
+            .map_err(|e| AiError::InvalidConfig(format!("ort mem pattern: {e}")))?
+            .with_prepacking(false)
+            .map_err(|e| AiError::InvalidConfig(format!("ort prepacking: {e}")))?
             .with_intra_threads(threads)
             .map_err(|e| AiError::InvalidConfig(format!("ort threads: {e}")))?
             .commit_from_file(model_dir.join("laya.onnx"))
@@ -147,7 +151,7 @@ impl NativeLayaEngine {
         let threads = std::env::var("KRONIS_LAYA_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(4);
+            .unwrap_or(2);
         Self::load_from_dir_with_data(&dir, data_dir, threads).ok()
     }
 

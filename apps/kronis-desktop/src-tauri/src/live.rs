@@ -311,8 +311,6 @@ pub struct LiveRuntime {
     last_known_coord: Mutex<Option<(f64, f64, i64)>>,
     system_one_ready_cache: Mutex<(bool, i64)>,
     system_one_client: reqwest::Client,
-    #[cfg(not(target_os = "android"))]
-    native_laya: Arc<tokio::sync::OnceCell<Option<kronis_ai::NativeLayaEngine>>>,
     app_handle: std::sync::Mutex<Option<AppHandle>>,
 }
 
@@ -374,8 +372,6 @@ impl LiveRuntime {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
-            #[cfg(not(target_os = "android"))]
-            native_laya: Arc::new(tokio::sync::OnceCell::new()),
             app_handle: std::sync::Mutex::new(None),
         })
     }
@@ -474,15 +470,9 @@ impl LiveRuntime {
             }
         }
         #[cfg(not(target_os = "android"))]
-        let native_ready = {
-            if let Some(loaded) = self.native_laya.get() {
-                loaded.is_some()
-            } else {
-                kronis_ai::resolve_laya_model_dir(Some(&self.data_dir)).is_some()
-                    && kronis_ai::laya_native::resolve_onnxruntime_dylib_path(Some(&self.data_dir))
-                        .is_some()
-            }
-        };
+        let native_ready = kronis_ai::resolve_laya_model_dir(Some(&self.data_dir)).is_some()
+            && kronis_ai::laya_native::resolve_onnxruntime_dylib_path(Some(&self.data_dir))
+                .is_some();
         #[cfg(target_os = "android")]
         let native_ready = false;
 
@@ -2251,32 +2241,7 @@ impl LiveRuntime {
             }
             #[cfg(not(target_os = "android"))]
             if res.is_none() {
-                let data_dir = self.data_dir.clone();
-                let engine_opt = self
-                    .native_laya
-                    .get_or_init(|| async move {
-                        tokio::task::spawn_blocking(move || {
-                            kronis_ai::NativeLayaEngine::try_load_default(Some(&data_dir))
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    })
-                    .await;
-                if let Some(engine) = engine_opt.as_ref() {
-                    let eng_cell = Arc::clone(&self.native_laya);
-                    let req_c = req.clone();
-                    let _ = engine;
-                    res = tokio::task::spawn_blocking(move || {
-                        eng_cell
-                            .get()
-                            .and_then(|o| o.as_ref())
-                            .and_then(|eng| eng.decide(&req_c).ok())
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                }
+                res = crate::ai_manager::evaluate_laya_oneshot(&self.data_dir, &req).await;
             }
             if res.is_none()
                 && let Some(url) = settings

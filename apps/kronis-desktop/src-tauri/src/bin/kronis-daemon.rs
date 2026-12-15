@@ -1,4 +1,11 @@
 fn main() {
+    if let Some(dir_opt) = kronis_desktop_lib::ai_manager::parse_laya_oneshot_args() {
+        let dir = dir_opt
+            .or_else(|| kronis_desktop_lib::theme::resolve_linux_data_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        std::process::exit(kronis_desktop_lib::ai_manager::run_laya_oneshot_stdio(&dir));
+    }
+
     let data_dir = kronis_desktop_lib::theme::resolve_linux_data_dir()
         .expect("failed resolving Linux XDG data dir for kronis-daemon");
 

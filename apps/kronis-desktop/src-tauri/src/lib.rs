@@ -1,4 +1,4 @@
-mod ai_manager;
+pub mod ai_manager;
 mod auth;
 mod commands;
 mod context_probe;

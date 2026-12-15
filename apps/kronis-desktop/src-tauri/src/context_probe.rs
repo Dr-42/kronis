@@ -165,6 +165,7 @@ async fn detect_desktop_active_app() -> Option<String> {
     None
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn categorize_app_signal(name_or_title: &str) -> String {
     let lower = name_or_title.to_ascii_lowercase();
     if ["zoom", "teams", "webex", "meet", "jitsi", "discord"]

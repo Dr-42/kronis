@@ -40,6 +40,14 @@ fn configure_linux_webkit_backend() {
 }
 
 fn main() {
+    #[cfg(not(target_os = "android"))]
+    if let Some(dir_opt) = kronis_desktop_lib::ai_manager::parse_laya_oneshot_args() {
+        let dir = dir_opt
+            .or_else(|| kronis_desktop_lib::theme::resolve_linux_data_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        std::process::exit(kronis_desktop_lib::ai_manager::run_laya_oneshot_stdio(&dir));
+    }
+
     #[cfg(target_os = "linux")]
     configure_linux_webkit_backend();
 
