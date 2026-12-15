@@ -3,20 +3,50 @@
     <div class="sidenav-logo">
       <span class="logo-icon">◈</span>
       <span class="logo-text">kronis</span>
+      <button type="button" class="close-drawer-btn" @click="$emit('closeAside')" title="Close">
+        ×
+      </button>
     </div>
 
     <div class="nav-sections">
-      <router-link
-        v-for="item in navItems"
-        :key="item.to"
-        :to="item.to"
+      <div class="menu-group-label">Preferences</div>
+
+      <button type="button" class="nav-item" @click="trigger('openSettings')">
+        <cog-icon :size="16" />
+        <span>Settings</span>
+      </button>
+
+      <button type="button" class="nav-item" @click="trigger('openThemeSelector')">
+        <palette-icon :size="16" />
+        <span>Theme</span>
+        <span class="nav-tag">{{ activeTheme }}</span>
+      </button>
+
+      <button type="button" class="nav-item" @click="trigger('openSecuritySettings')">
+        <shield-icon :size="16" />
+        <span>App lock</span>
+        <span class="nav-tag">{{ lockLabel }}</span>
+      </button>
+
+      <button
+        v-if="lockMode !== 'none'"
+        type="button"
         class="nav-item"
-        :class="{ active: $route.path === item.to }"
-        @click="$emit('closeAside')"
+        @click="trigger('lockNow')"
       >
-        <component :is="item.icon" :size="16" />
-        <span>{{ item.label }}</span>
-      </router-link>
+        <lock-icon :size="16" />
+        <span>Lock app now</span>
+      </button>
+
+      <button type="button" class="nav-item" @click="trigger('openMesh')">
+        <lan-icon :size="16" />
+        <span>Devices &amp; Sync</span>
+      </button>
+
+      <button type="button" class="nav-item" @click="trigger('openWizard')">
+        <replay-icon :size="16" />
+        <span>Replay Onboarding</span>
+      </button>
     </div>
 
     <div class="nav-footer">
@@ -24,29 +54,70 @@
         <span class="status-dot" :class="{ offline: !crsqliteLoaded }"></span>
         <span>{{ crsqliteLoaded ? 'cr-sqlite active' : 'local sqlite' }}</span>
       </div>
-      <div class="footer-meta">{{ displayName }}</div>
+
+      <div class="sidebar-account-card">
+        <div class="avatar-circle">
+          <img
+            v-if="avatarUrl && !avatarImgError"
+            :src="avatarUrl"
+            alt="Account"
+            class="avatar-photo"
+            referrerpolicy="no-referrer"
+            @error="avatarImgError = true"
+          />
+          <span v-else class="avatar-initials">{{ initials }}</span>
+        </div>
+        <div class="account-meta">
+          <strong class="account-name">{{ displayName }}</strong>
+          <span class="account-sub">
+            {{ email || (loggedIn ? 'Signed in' : 'Local profile') }}
+          </span>
+        </div>
+      </div>
+
+      <div class="account-actions">
+        <button type="button" class="nav-item compact" @click="trigger('openAccountModal')">
+          <account-circle-icon :size="15" />
+          <span>{{ loggedIn ? 'Manage accounts' : 'Sign in with Google' }}</span>
+        </button>
+
+        <button
+          v-if="loggedIn"
+          type="button"
+          class="nav-item compact danger"
+          @click="trigger('signOut')"
+        >
+          <logout-icon :size="15" />
+          <span>Sign out</span>
+        </button>
+      </div>
     </div>
   </aside>
 </template>
 
 <script lang="ts">
-import { defineComponent } from 'vue';
-import ClockOutlineIcon from 'vue-material-design-icons/ClockOutline.vue';
-import GraphOutlineIcon from 'vue-material-design-icons/GraphOutline.vue';
-import HistoryIcon from 'vue-material-design-icons/History.vue';
-import ChartLineIcon from 'vue-material-design-icons/ChartLine.vue';
-import HeartFlashIcon from 'vue-material-design-icons/HeartFlash.vue';
-import AccessPointNetworkIcon from 'vue-material-design-icons/AccessPointNetwork.vue';
+import { defineComponent, type PropType } from 'vue';
+import CogIcon from 'vue-material-design-icons/Cog.vue';
+import PaletteIcon from 'vue-material-design-icons/Palette.vue';
+import AccountCircleIcon from 'vue-material-design-icons/AccountCircle.vue';
+import ShieldIcon from 'vue-material-design-icons/Shield.vue';
+import LockIcon from 'vue-material-design-icons/Lock.vue';
+import LogoutIcon from 'vue-material-design-icons/Logout.vue';
+import LanIcon from 'vue-material-design-icons/Lan.vue';
+import ReplayIcon from 'vue-material-design-icons/Replay.vue';
+import { DeviceLockMode } from '../../types';
 
 export default defineComponent({
   name: 'AsideMenu',
   components: {
-    ClockOutlineIcon,
-    GraphOutlineIcon,
-    HistoryIcon,
-    ChartLineIcon,
-    HeartFlashIcon,
-    AccessPointNetworkIcon,
+    CogIcon,
+    PaletteIcon,
+    AccountCircleIcon,
+    ShieldIcon,
+    LockIcon,
+    LogoutIcon,
+    LanIcon,
+    ReplayIcon,
   },
   props: {
     isOpen: {
@@ -57,31 +128,86 @@ export default defineComponent({
       type: Boolean,
       default: false,
     },
-    owner: {
+    activeTheme: {
       type: String,
-      default: 'local',
-    },
-    space: {
-      type: String,
-      default: 'private',
+      default: 'void',
     },
     displayName: {
       type: String,
       default: 'Local User',
     },
+    email: {
+      type: String as PropType<string | null>,
+      default: null,
+    },
+    avatarUrl: {
+      type: String as PropType<string | null>,
+      default: null,
+    },
+    loggedIn: {
+      type: Boolean,
+      default: false,
+    },
+    lockMode: {
+      type: String as PropType<DeviceLockMode>,
+      default: 'none',
+    },
   },
-  emits: ['closeAside'],
+  emits: [
+    'closeAside',
+    'openSettings',
+    'openSecuritySettings',
+    'openThemeSelector',
+    'openAccountModal',
+    'openMesh',
+    'openWizard',
+    'signOut',
+    'lockNow',
+  ],
   data() {
     return {
-      navItems: [
-        { to: '/', label: 'Timeline', icon: 'ClockOutlineIcon' },
-        { to: '/graph', label: 'Graph', icon: 'GraphOutlineIcon' },
-        { to: '/history', label: 'History', icon: 'HistoryIcon' },
-        { to: '/analysis', label: 'Analysis', icon: 'ChartLineIcon' },
-        { to: '/fitness', label: 'Fitness', icon: 'HeartFlashIcon' },
-        { to: '/mesh', label: 'Mesh', icon: 'AccessPointNetworkIcon' },
-      ],
+      avatarImgError: false,
     };
+  },
+  watch: {
+    avatarUrl() {
+      this.avatarImgError = false;
+    },
+  },
+  computed: {
+    initials(): string {
+      const clean = (this.displayName || 'LU').trim();
+      const parts = clean.split(/\s+/).filter(Boolean);
+      if (parts.length >= 2) {
+        return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+      }
+      return clean.slice(0, 2).toUpperCase() || 'LU';
+    },
+    lockLabel(): string {
+      const map: Record<string, string> = {
+        none: 'Off',
+        password: 'Password',
+        pattern: 'Pattern',
+        biometrics: 'Biometric',
+      };
+      return map[this.lockMode] || 'Off';
+    },
+  },
+  methods: {
+    trigger(
+      eventName:
+        | 'openSettings'
+        | 'openSecuritySettings'
+        | 'openThemeSelector'
+        | 'openAccountModal'
+        | 'openMesh'
+        | 'openWizard'
+        | 'signOut'
+        | 'lockNow'
+    ) {
+      this.$emit(eventName);
+      this.$emit('closeAside');
+    },
   },
 });
 </script>
@@ -94,7 +220,7 @@ export default defineComponent({
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   transition: transform 0.2s ease, background 0.25s ease;
   z-index: 40;
@@ -105,7 +231,7 @@ export default defineComponent({
   align-items: center;
   gap: 0.6rem;
   height: 50px;
-  padding: 0 1.15rem;
+  padding: 0 1.05rem;
   border-bottom: 1px solid var(--border);
 }
 
@@ -123,6 +249,20 @@ export default defineComponent({
   letter-spacing: -0.02em;
 }
 
+.close-drawer-btn {
+  display: none;
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
 .nav-sections {
   flex: 1;
   padding: 0.75rem 0.55rem;
@@ -132,14 +272,28 @@ export default defineComponent({
   overflow-y: auto;
 }
 
+.menu-group-label {
+  padding: 0.2rem 0.65rem 0.35rem;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-3);
+}
+
 .nav-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.6rem 0.75rem;
+  gap: 0.6rem;
+  padding: 0.58rem 0.7rem;
   border-radius: 6px;
   color: var(--text-2);
-  text-decoration: none;
+  font-family: inherit;
   font-size: 12px;
   transition: background 0.15s, color 0.15s;
 }
@@ -149,23 +303,41 @@ export default defineComponent({
   color: var(--text);
 }
 
-.nav-item.active {
-  background: var(--accent-dim);
-  color: var(--accent-text);
+.nav-item.compact {
+  padding: 0.45rem 0.55rem;
+  font-size: 11.5px;
+}
+
+.nav-item.danger {
+  color: var(--red);
+}
+
+.nav-tag {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
 }
 
 .nav-footer {
-  padding: 0.85rem 1.1rem 1rem;
+  padding: 0.75rem 0.7rem calc(0.8rem + env(safe-area-inset-bottom));
   border-top: 1px solid var(--border);
-  font-size: 11px;
-  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  background: var(--surface);
 }
 
 .footer-status {
   display: flex;
   align-items: center;
   gap: 0.45rem;
-  margin-bottom: 0.25rem;
+  padding: 0 0.25rem;
+  font-size: 10.5px;
+  color: var(--text-3);
 }
 
 .status-dot {
@@ -182,9 +354,67 @@ export default defineComponent({
   box-shadow: none;
 }
 
-.footer-meta {
-  font-size: 10px;
+.sidebar-account-card {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.5rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.avatar-circle {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(124, 108, 255, 0.2);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  flex-shrink: 0;
+}
+
+.avatar-photo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.avatar-initials {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.account-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.account-name {
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-sub {
+  font-size: 10.5px;
   color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 @media (max-width: 780px) {
@@ -198,6 +428,11 @@ export default defineComponent({
   .sidenav.open {
     transform: translateX(0);
     box-shadow: 8px 0 28px rgba(0, 0, 0, 0.5);
+  }
+  .close-drawer-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 }
 </style>

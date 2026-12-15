@@ -242,13 +242,13 @@
       <div class="security-section">
         <div class="security-head">
           <div>
-            <div class="section-label">Activity Pack &amp; Setup Wizard</div>
+            <div class="section-label">Activity Pack &amp; Onboarding</div>
             <p class="import-hint" style="margin: 0.2rem 0 0 0">
               Switch starter blocks without deleting any activity types already logged in your timeline.
             </p>
           </div>
           <button type="button" class="btn btn-sm" @click="$emit('openWizard')">
-            Setup Wizard
+            Replay Onboarding
           </button>
         </div>
         <div v-if="packOptions.length" class="import-row">

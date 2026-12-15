@@ -6,29 +6,25 @@
       <aside-menu
         :isOpen="asideOpen"
         :crsqliteLoaded="crsqliteLoaded"
-        :owner="owner"
-        :space="space"
+        :activeTheme="activeTheme"
         :displayName="authState?.active_display_name || owner"
+        :email="authState?.active_email || null"
+        :avatarUrl="authState?.active_avatar_url || null"
+        :loggedIn="Boolean(authState?.logged_in)"
+        :lockMode="lockState?.mode || 'none'"
         @closeAside="asideOpen = false"
+        @openThemeSelector="currentModal = 'theme'"
+        @openSettings="openSettingsModal('general')"
+        @openSecuritySettings="openSettingsModal('security')"
+        @openAccountModal="currentModal = 'account'"
+        @openMesh="$router.push('/mesh')"
+        @openWizard="currentModal = 'wizard'"
+        @signOut="signOutAccount"
+        @lockNow="lockAppNow"
       />
 
       <div class="workspace">
-        <navbar
-          :activeTheme="activeTheme"
-          :displayName="authState?.active_display_name || owner"
-          :email="authState?.active_email || null"
-          :avatarUrl="authState?.active_avatar_url || null"
-          :loggedIn="Boolean(authState?.logged_in)"
-          :lockMode="lockState?.mode || 'none'"
-          @toggleAside="asideOpen = !asideOpen"
-          @openThemeSelector="currentModal = 'theme'"
-          @openSettings="openSettingsModal('general')"
-          @openSecuritySettings="openSettingsModal('security')"
-          @openAccountModal="currentModal = 'account'"
-          @openMesh="$router.push('/mesh')"
-          @signOut="signOutAccount"
-          @lockNow="lockAppNow"
-        />
+        <navbar @toggleAside="asideOpen = !asideOpen" />
 
         <error-display v-if="globalError" :errorText="globalError" @dismiss="globalError = ''" />
 
@@ -434,41 +430,56 @@ export default defineComponent({
 }
 
 .mobile-bottom-nav {
-  display: none;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding: 0.35rem 0.75rem calc(0.35rem + env(safe-area-inset-bottom));
+  z-index: 38;
+}
+
+.mob-nav-btn {
+  flex: 1;
+  max-width: 112px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0.38rem 0.3rem;
+  border-radius: 8px;
+  text-decoration: none;
+  color: var(--text-2);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mob-nav-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.mob-nav-btn.active {
+  color: var(--accent-text);
+  background: var(--accent-dim);
 }
 
 @media (max-width: 780px) {
   .mobile-bottom-nav {
-    display: flex;
-    align-items: stretch;
     justify-content: space-around;
-    flex-shrink: 0;
-    background: var(--surface);
-    border-top: 1px solid var(--border);
+    gap: 0;
     padding: 0.25rem 0.25rem calc(0.25rem + env(safe-area-inset-bottom));
-    z-index: 38;
   }
 
   .mob-nav-btn {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
+    max-width: none;
     padding: 0.35rem 0.15rem;
-    border-radius: 8px;
-    text-decoration: none;
-    color: var(--text-2);
     font-size: 9.5px;
-    letter-spacing: 0.02em;
-    transition: background 0.14s ease, color 0.14s ease;
-  }
-
-  .mob-nav-btn.active {
-    color: var(--accent-text);
-    background: var(--accent-dim);
   }
 }
 

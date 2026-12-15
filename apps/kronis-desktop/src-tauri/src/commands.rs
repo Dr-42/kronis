@@ -2200,7 +2200,8 @@ pub async fn complete_onboarding(
         if let Some(pack) = packs.into_iter().find(|p| p.id == pack_id) {
             let (owner, space) = (cfg.owner.clone(), cfg.space.clone());
             let db = state.db.lock().await;
-            let _ = db.apply_ontology_pack(&owner, &space, &pack, true);
+            let replace_unused = !cfg.onboarding_completed;
+            let _ = db.apply_ontology_pack(&owner, &space, &pack, replace_unused);
             let _ = save_ontology_pack_to_dir(&state.data_dir, &pack);
             cfg.selected_pack_id = Some(pack.id);
         }
