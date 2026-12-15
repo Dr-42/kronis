@@ -4,7 +4,10 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import androidx.wear.watchface.complications.data.ComplicationData
 import androidx.wear.watchface.complications.data.ComplicationType
@@ -82,7 +85,9 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
                 WatchArcSpan(0.27f, 0.42f, "#F59E0B", isActive = false, isPast = false),
                 WatchArcSpan(0.42f, 0.56f, "#22C55E", isActive = true, isPast = false)
             ),
-            updatedAtMs = System.currentTimeMillis()
+            updatedAtMs = System.currentTimeMillis(),
+            themeId = WatchMenuCache.read(applicationContext).themeId,
+            activeIcon = "code-tags"
         )
         val icon = Icon.createWithBitmap(renderTimelineOverlay(sample))
         return when (type) {
@@ -103,19 +108,143 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
     }
 
     private fun renderTimelineOverlay(snap: WatchFaceSnapshot): Bitmap {
-        val size = 240
+        val size = 280
         val scale = size / 450f
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         val c = size / 2f
+        val palette = WatchMenuCache.paletteFor(snap.themeId)
 
-        // Concentric double-lap 12h rings scaled cleanly from 450x450 dial_bg.png:
+        // 1. Theme-synced circular watch dial base + inner theme glow
+        paint.style = Paint.Style.FILL
+        paint.shader = RadialGradient(
+            c,
+            c,
+            c,
+            intArrayOf(palette.surface, palette.bg),
+            floatArrayOf(0.58f, 1.0f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(c, c, c, paint)
+        paint.shader = null
+
+        paint.color = palette.accentDim
+        paint.alpha = if (palette.isLight) 75 else 110
+        canvas.drawCircle(c, c, 146f * scale, paint)
+
+        // Inner guilloche chapter ring synced to palette border
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.6f * scale
+        paint.color = palette.border2
+        paint.alpha = if (palette.isLight) 160 else 190
+        canvas.drawCircle(c, c, 146f * scale, paint)
+
+        // Outer theme bezel accent ring
+        paint.strokeWidth = 3.2f * scale
+        paint.color = palette.accent
+        paint.alpha = if (palette.isLight) 215 else 170
+        canvas.drawCircle(c, c, c - 3.2f * scale, paint)
+
+        // Concentric double-lap 12h rings scaled cleanly for 450x450 dial coordinates:
         // Inner AM (00:00..12:00) radius 163*scale, Outer PM (12:00..24:00) radius 178*scale
         val amR = 163f * scale
         val pmR = 178f * scale
         val amRect = RectF(c - amR, c - amR, c + amR, c + amR)
         val pmRect = RectF(c - pmR, c - pmR, c + pmR, c + pmR)
+
+        // Subtle AM/PM track grooves
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 9f * scale
+        paint.color = palette.surface2
+        paint.alpha = if (palette.isLight) 205 else 160
+        canvas.drawCircle(c, c, amR, paint)
+        canvas.drawCircle(c, c, pmR, paint)
+
+        // 60 minute ticks + 12 themed hour indices around outer dial chapter ring
+        for (idx in 0 until 60) {
+            val isHour = idx % 5 == 0
+            val isCardinal = idx % 15 == 0
+            val angleRad = Math.toRadians(-90.0 + idx * 6.0)
+            val outer = (if (isHour) 216f else 214f) * scale
+            val inner = (if (isCardinal) 195f else if (isHour) 199f else 206f) * scale
+            paint.strokeWidth = (if (isCardinal) 3.4f else if (isHour) 2.2f else 1.2f) * scale
+            paint.color = when {
+                isCardinal -> palette.accent
+                isHour -> palette.text
+                else -> palette.text2
+            }
+            paint.alpha = when {
+                isCardinal -> 240
+                isHour -> 210
+                else -> 125
+            }
+            canvas.drawLine(
+                c + inner * cos(angleRad).toFloat(),
+                c + inner * sin(angleRad).toFloat(),
+                c + outer * cos(angleRad).toFloat(),
+                c + outer * sin(angleRad).toFloat(),
+                paint
+            )
+        }
+
+        // High-contrast backing surfaces for WFF text slots (so light themes remain crisp behind bright WFF text)
+        val cardFill = when (palette.id) {
+            "paper" -> Color.parseColor("#211b17")
+            "chalk" -> Color.parseColor("#162033")
+            else -> palette.surface2
+        }
+        val cardStroke = palette.accent
+
+        // Upper 12h KRONIS crest pill + theme-synced KRONIS wordmark above WFF Date
+        val topRect = RectF(120f * scale, 91f * scale, 330f * scale, 148f * scale)
+        paint.style = Paint.Style.FILL
+        paint.color = cardFill
+        paint.alpha = if (palette.isLight) 236 else 185
+        canvas.drawRoundRect(topRect, 14f * scale, 14f * scale, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.6f * scale
+        paint.color = cardStroke
+        paint.alpha = 205
+        canvas.drawRoundRect(topRect, 14f * scale, 14f * scale, paint)
+
+        val crestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = palette.accentText
+            alpha = 250
+            textSize = 14.5f * scale
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.14f
+        }
+        canvas.drawText("KRONIS", c, 111f * scale, crestPaint)
+
+        // 9h Heart Rate subdial (cx=105, cy=225, r=45) & 3h Energy subdial (cx=345, cy=225, r=45)
+        for (cxSub in floatArrayOf(105f * scale, 345f * scale)) {
+            val cySub = 225f * scale
+            val subR = 45f * scale
+            paint.style = Paint.Style.FILL
+            paint.color = cardFill
+            paint.alpha = if (palette.isLight) 236 else 210
+            canvas.drawCircle(cxSub, cySub, subR, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 2.0f * scale
+            paint.color = cardStroke
+            paint.alpha = 185
+            canvas.drawCircle(cxSub, cySub, subR, paint)
+        }
+
+        // 6h Active block capsule fill & bottom telemetry pill
+        val capRect = RectF(92f * scale, 284f * scale, 358f * scale, 346f * scale)
+        paint.style = Paint.Style.FILL
+        paint.color = cardFill
+        paint.alpha = if (palette.isLight) 238 else 215
+        canvas.drawRoundRect(capRect, 31f * scale, 31f * scale, paint)
+
+        val botRect = RectF(100f * scale, 351f * scale, 350f * scale, 381f * scale)
+        paint.color = cardFill
+        paint.alpha = if (palette.isLight) 225 else 175
+        canvas.drawRoundRect(botRect, 15f * scale, 15f * scale, paint)
 
         paint.style = Paint.Style.STROKE
         paint.strokeCap = Paint.Cap.BUTT
@@ -177,7 +306,7 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
         // Live NOW orb colored with the active task color on active AM/PM ring
         drawMarkerOn12hLap(canvas, paint, c, amR, pmR, nowFrac, Color.parseColor("#FFFFFF"), 5.5f * scale, haloColor = activeCol)
 
-        // Dynamic task-colored glow rim around 6 o'clock capsule (x=92..358, y=284..346 @450px)
+        // Dynamic task-colored glow rim + Material icon badge inside 6 o'clock capsule (x=92..358, y=284..346 @450px)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 3.2f * scale
         paint.color = activeCol
@@ -188,6 +317,35 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             31f * scale,
             paint
         )
+
+        val badgeCx = 120f * scale
+        val badgeCy = 315f * scale
+        val badgeR = 19f * scale
+        paint.style = Paint.Style.FILL
+        paint.color = activeCol
+        paint.alpha = 48
+        canvas.drawCircle(badgeCx, badgeCy, badgeR, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.8f * scale
+        paint.alpha = 215
+        canvas.drawCircle(badgeCx, badgeCy, badgeR, paint)
+        WatchMaterialIcons.drawIcon(
+            canvas = canvas,
+            icon = snap.activeIcon,
+            fallbackNameOrTitle = snap.activeTitle,
+            cx = badgeCx,
+            cy = badgeCy,
+            sizePx = 22f * scale,
+            color = activeCol,
+            overridePath = snap.activeIconPath
+        )
+
+        // Central theme-synced pinion ring behind hands
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.4f * scale
+        paint.color = palette.accent
+        paint.alpha = 220
+        canvas.drawCircle(c, c, 13f * scale, paint)
 
         return bmp
     }

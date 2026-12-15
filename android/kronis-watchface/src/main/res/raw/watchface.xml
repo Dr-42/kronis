@@ -4,13 +4,7 @@
     <Metadata key="STEP_GOAL" value="10000" />
 
     <Scene backgroundColor="#ff000000">
-        <!-- High-res obsidian dial, ticks, AM/PM orbital tracks, and larger subdials -->
-        <PartImage x="0" y="0" width="450" height="450" alpha="255">
-            <Variant mode="AMBIENT" target="alpha" value="72" />
-            <Image resource="dial_bg" />
-        </PartImage>
-
-        <!-- Dynamic Double-Lap 12h Task-Colored Winding Strips (Inner 00-12h AM + Outer 12-24h PM) -->
+        <!-- Theme-synced dial, ticks, subdials & Double-Lap 12h Task Winding Strips -->
         <ComplicationSlot
             slotId="3"
             x="0"
@@ -43,20 +37,12 @@
             </Complication>
         </ComplicationSlot>
 
-        <!-- Upper 12 o'clock crest + larger Date -->
-        <PartText x="145" y="96" width="160" height="22" alpha="250">
-            <Variant mode="AMBIENT" target="alpha" value="125" />
-            <Text align="CENTER" ellipsis="FALSE">
-                <Font family="SYNC_TO_DEVICE" size="15" weight="BOLD" slant="NORMAL" color="#ff818cf8">
-                    <Template>KRONIS</Template>
-                </Font>
-            </Text>
-        </PartText>
+        <!-- Upper 12 o'clock Date (theme-synced KRONIS crest is rendered on the live dial slot) -->
         <PartText x="125" y="118" width="200" height="26" alpha="250">
             <Variant mode="AMBIENT" target="alpha" value="145" />
             <Localization calendar="GREGORIAN" locales="en_US" />
             <Text align="CENTER" ellipsis="FALSE">
-                <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" slant="NORMAL" color="#ffcbd5e1">
+                <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" slant="NORMAL" color="#ffe2e8f0">
                     <Template>%s<Parameter expression="icuText(&quot;EEE d MMM&quot;)" /></Template>
                 </Font>
             </Text>
@@ -167,18 +153,18 @@
             <BoundingBox x="0" y="0" width="266" height="62" />
 
             <Complication type="LONG_TEXT">
-                <PartText x="14" y="7" width="238" height="18" alpha="245">
+                <PartText x="52" y="8" width="200" height="17" alpha="245">
                     <Variant mode="AMBIENT" target="alpha" value="125" />
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="13" weight="BOLD" slant="NORMAL" color="#ff4ade80">
+                        <Font family="SYNC_TO_DEVICE" size="12" weight="BOLD" slant="NORMAL" color="#ff94a3b8">
                             <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
                         </Font>
                     </Text>
                 </PartText>
-                <PartText x="14" y="27" width="238" height="28" alpha="255">
+                <PartText x="52" y="27" width="200" height="28" alpha="255">
                     <Variant mode="AMBIENT" target="alpha" value="185" />
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="21" weight="BOLD" slant="NORMAL" color="#fff1f5f9">
+                        <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" slant="NORMAL" color="#fff8fafc">
                             <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
                         </Font>
                     </Text>
@@ -186,9 +172,9 @@
             </Complication>
 
             <Complication type="SHORT_TEXT">
-                <PartText x="14" y="17" width="238" height="28">
+                <PartText x="52" y="17" width="200" height="28">
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" slant="NORMAL" color="#fff1f5f9">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" slant="NORMAL" color="#fff8fafc">
                             <Template>%s · %s<Parameter expression="[COMPLICATION.TEXT]" /><Parameter expression="[COMPLICATION.TITLE]" /></Template>
                         </Font>
                     </Text>
@@ -224,7 +210,7 @@
         <PartDraw x="216" y="216" width="18" height="18" alpha="255">
             <Ellipse x="1" y="1" width="16" height="16">
                 <Fill color="#ff11141e" />
-                <Stroke color="#ffa78bfa" thickness="2" />
+                <Stroke color="#ffcbd5e1" thickness="2" />
             </Ellipse>
             <Ellipse x="6" y="6" width="6" height="6">
                 <Fill color="#fff8fafc" />

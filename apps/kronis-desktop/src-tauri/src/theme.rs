@@ -113,6 +113,8 @@ pub struct AppSettingsDto {
     pub oauth_client_secret: Option<String>,
     #[serde(default)]
     pub oauth_client_secret_configured: bool,
+    #[serde(default)]
+    pub ai_tier_override: Option<u16>,
 }
 
 impl Default for AppSettingsDto {
@@ -133,6 +135,7 @@ impl Default for AppSettingsDto {
             oauth_client_id: None,
             oauth_client_secret: None,
             oauth_client_secret_configured: false,
+            ai_tier_override: None,
         }
     }
 }
@@ -163,6 +166,48 @@ impl Default for MeshConfigDto {
             trusted_pubkeys: Vec::new(),
         }
     }
+}
+
+pub fn fallback_ai_tier_for_device(device_kind: &str, device_name: &str) -> (u16, &'static str) {
+    let lower_name = device_name.to_ascii_lowercase();
+    let lower_kind = device_kind.to_ascii_lowercase();
+    if lower_name.contains("nixos") {
+        (300, "nixos_gpu")
+    } else if lower_kind == "phone" || lower_kind == "android" {
+        (200, "phone_npu")
+    } else if lower_kind == "watch" {
+        (10, "watch")
+    } else {
+        (100, "desktop_cpu")
+    }
+}
+
+pub fn detect_ai_tier_and_role(
+    settings: &AppSettingsDto,
+    device_kind: &str,
+    device_name: &str,
+) -> (u16, &'static str) {
+    if let Some(ov) = settings.ai_tier_override {
+        let role = match ov {
+            250.. => "nixos_gpu",
+            150..=249 => "phone_npu",
+            50..=149 => "desktop_cpu",
+            _ => "watch",
+        };
+        return (ov, role);
+    }
+    if cfg!(target_os = "android") {
+        return (200, "phone_npu");
+    }
+    let is_nixos = Path::new("/etc/NIXOS").exists()
+        || std::fs::read_to_string("/etc/os-release")
+            .map(|s| s.to_ascii_lowercase().contains("id=nixos"))
+            .unwrap_or(false)
+        || device_name.to_ascii_lowercase().contains("nixos");
+    if is_nixos {
+        return (300, "nixos_gpu");
+    }
+    fallback_ai_tier_for_device(device_kind, device_name)
 }
 
 pub fn detect_device_kind() -> String {

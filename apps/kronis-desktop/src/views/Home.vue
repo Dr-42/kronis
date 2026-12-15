@@ -62,6 +62,9 @@
         </span>
         <span class="badge" v-if="live.ai_backend">
           ai: {{ live.ai_backend === 'system_one_http' ? 'laya+cluster' : 'cluster+rules' }}
+          <template v-if="live.ai_leader_device_name">
+            {{ live.is_this_device_ai_leader ? ` @ ${live.ai_leader_device_name}` : ` → ${live.ai_leader_device_name}` }}
+          </template>
         </span>
         <span class="badge badge-accent" v-if="live.top_pattern_matches && live.top_pattern_matches.length > 0">
           prior: {{ live.top_pattern_matches[0].label }} ({{ Math.round(live.top_pattern_matches[0].score * 100) }}%)
@@ -131,7 +134,9 @@
               :disabled="busy"
               @click="handleSwitchBlock({ activityType: t.name, title: '' })"
             >
-              <span class="qp-dot" :style="{ backgroundColor: t.color_hex }"></span>
+              <span class="qp-icon" :style="{ color: t.color_hex }">
+                <activity-icon :name="iconForType(t)" :iconPath="t.icon_path || ''" :size="14" />
+              </span>
               <span>{{ t.label }}</span>
             </button>
           </div>
@@ -181,8 +186,10 @@
 
     <add-activity-type-modal
       v-if="activeModal === 'addType'"
+      :activityTypes="activityTypes"
       @close="activeModal = null"
       @done="handleAddActivityType"
+      @updated="handleUpdateActivityType"
     />
 
     <split-block-modal
@@ -218,6 +225,7 @@ import NextBlockModal from '../components/modals/NextBlockModal.vue';
 import AddActivityTypeModal from '../components/modals/AddActivityTypeModal.vue';
 import SplitBlockModal from '../components/modals/SplitBlockModal.vue';
 import AdjustBlockModal from '../components/modals/AdjustBlockModal.vue';
+import ActivityIcon from '../components/common/ActivityIcon.vue';
 import {
   ActivityTypeDto,
   HomeStateDto,
@@ -226,6 +234,7 @@ import {
   MicroLabelResultDto,
   MicroLabelSet,
   TimeBlockRecord,
+  activityIcon,
   formatDayShort,
   formatError,
   startOfLocalDayMs,
@@ -243,6 +252,7 @@ export default defineComponent({
     AddActivityTypeModal,
     SplitBlockModal,
     AdjustBlockModal,
+    ActivityIcon,
   },
   data() {
     return {
@@ -325,9 +335,14 @@ export default defineComponent({
         this.busy = false;
       }
     },
+    iconForType(t: ActivityTypeDto): string {
+      return t.icon || activityIcon(this.activityTypes, t.name);
+    },
     async handleAddActivityType(payload: {
       name: string;
       colorHex: string;
+      icon: string;
+      iconPath?: string | null;
       contextGroup: string | null;
     }) {
       this.busy = true;
@@ -336,6 +351,33 @@ export default defineComponent({
         await invoke('add_activity_type', {
           name: payload.name,
           colorHex: payload.colorHex,
+          icon: payload.icon,
+          iconPath: payload.iconPath ?? null,
+          contextGroup: payload.contextGroup,
+        });
+        this.activeModal = null;
+        await this.refreshState();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.busy = false;
+      }
+    },
+    async handleUpdateActivityType(payload: {
+      name: string;
+      colorHex: string;
+      icon: string;
+      iconPath?: string | null;
+      contextGroup: string;
+    }) {
+      this.busy = true;
+      this.errorText = '';
+      try {
+        await invoke('update_activity_type', {
+          name: payload.name,
+          colorHex: payload.colorHex,
+          icon: payload.icon,
+          iconPath: payload.iconPath ?? null,
           contextGroup: payload.contextGroup,
         });
         this.activeModal = null;
@@ -656,9 +698,9 @@ export default defineComponent({
   color: var(--accent-text);
 }
 
-.qp-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+.qp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 </style>

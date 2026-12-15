@@ -93,6 +93,8 @@ pub fn import_time_scheduler_dir(
             let payload = ActivityTypePayload {
                 name: bt.name.clone(),
                 color_hex,
+                icon: Some(crate::ontology::default_icon_for_activity(&bt.name).to_string()),
+                icon_path: None,
                 parent: Some("legacy.time_scheduler".to_string()),
                 context_group: None,
             };

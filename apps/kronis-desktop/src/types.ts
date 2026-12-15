@@ -54,8 +54,18 @@ export interface ActivityTypeDto {
   name: string;
   label: string;
   color_hex: string;
+  icon?: string | null;
+  icon_path?: string | null;
   parent: string | null;
   context_group: string | null;
+}
+
+export interface CachedWebIconDto {
+  id: string;
+  label: string;
+  path: string;
+  source_url: string;
+  downloaded_at_ms: number;
 }
 
 export interface MicroLabelSet {
@@ -120,6 +130,11 @@ export interface LiveTelemetryDto {
   active_cluster_id?: string | null;
   ai_backend?: string | null;
   top_pattern_matches?: { label: string; score: number; support_count: number }[];
+  self_ai_tier?: number;
+  ai_leader_device_id?: string | null;
+  ai_leader_device_name?: string | null;
+  ai_leader_tier?: number | null;
+  is_this_device_ai_leader?: boolean;
 }
 
 export interface DevicePresenceDto {
@@ -130,6 +145,8 @@ export interface DevicePresenceDto {
   is_self: boolean;
   is_priority: boolean;
   sync_addr: string | null;
+  ai_tier?: number;
+  is_ai_leader?: boolean;
 }
 
 export interface BlockAlertDto {
@@ -540,6 +557,52 @@ export function toDatetimeLocalValue(ms: number): string {
 export function activityColor(activityTypes: ActivityTypeDto[], name: string): string {
   const found = activityTypes.find((t) => t.name === name);
   return found ? found.color_hex : '#64748b';
+}
+
+export function activityIcon(activityTypes: ActivityTypeDto[], name: string): string {
+  const found = activityTypes.find((t) => t.name === name);
+  if (found?.icon) {
+    return found.icon;
+  }
+  const fallbackMap: Record<string, string> = {
+    'clinical.rounds': 'stethoscope',
+    'clinical.opd': 'hospital-building',
+    'clinical.ot': 'heart-pulse',
+    'clinical.fnac': 'flask',
+    'clinical.microscopy': 'microscope',
+    'clinical.teaching': 'school',
+    'clinical.admin': 'clipboard-check-outline',
+    'clinical.documentation': 'file-document-outline',
+    'study.pathology': 'flask',
+    'study.exam': 'brain',
+    'study.anki': 'notebook',
+    'study.pdf': 'book-open-page-variant',
+    'study.video': 'video',
+    'study.recall': 'lightbulb-outline',
+    'reading.physical': 'book-open-variant',
+    'reading.digital': 'laptop',
+    'reading.fiction': 'book-open-variant',
+    'reading.reference': 'notebook',
+    coding: 'code-tags',
+    writing: 'file-document-outline',
+    email: 'email-outline',
+    meeting: 'account-group',
+    'admin.general': 'briefcase',
+    'admin.academic': 'school',
+    'break.meal': 'food-apple',
+    'break.rest': 'coffee',
+    'break.walk': 'walk',
+    commute: 'car',
+    workout: 'dumbbell',
+    woodworking: 'hammer-wrench',
+    sleep: 'sleep',
+  };
+  return fallbackMap[name] || 'tag-outline';
+}
+
+export function activityIconPath(activityTypes: ActivityTypeDto[], name: string): string | null {
+  const found = activityTypes.find((t) => t.name === name);
+  return found?.icon_path || null;
 }
 
 export function activityLabel(activityTypes: ActivityTypeDto[], name: string): string {

@@ -10,7 +10,9 @@ data class WatchQuickPick(
     val name: String,
     val label: String,
     val colorHex: String,
-    val count: Int
+    val icon: String = "",
+    val iconPath: String = "",
+    val count: Int = 0
 )
 
 data class KronisWatchPalette(
@@ -36,6 +38,8 @@ data class WatchUiSnapshot(
     val themeId: String,
     val activeTitle: String,
     val activeColorHex: String,
+    val activeIcon: String = "",
+    val activeIconPath: String = "",
     val quickPicks: List<WatchQuickPick>
 )
 
@@ -45,17 +49,19 @@ object WatchMenuCache {
     private const val KEY_THEME_ID = "active_theme"
     private const val KEY_ACTIVE_TITLE = "active_title"
     private const val KEY_ACTIVE_COLOR = "active_color"
+    private const val KEY_ACTIVE_ICON = "active_icon"
+    private const val KEY_ACTIVE_ICON_PATH = "active_icon_path"
     private const val KEY_QUICK_PICKS = "watch_quick_picks"
 
     private val defaultQuickPicks = listOf(
-        WatchQuickPick("coding", "Coding", "#22c55e", 0),
-        WatchQuickPick("study.pathology", "Study Pathology", "#acfe0e", 0),
-        WatchQuickPick("clinical.rounds", "Clinical Rounds", "#06b6d4", 0),
-        WatchQuickPick("clinical.microscopy", "Microscope", "#6c63ff", 0),
-        WatchQuickPick("reading.physical", "Physical Reading", "#f59e0b", 0),
-        WatchQuickPick("workout", "Workout", "#ef4444", 0),
-        WatchQuickPick("sleep", "Sleep", "#1e3a8a", 0),
-        WatchQuickPick("break.rest", "Rest", "#84cc16", 0)
+        WatchQuickPick("coding", "Coding", "#22c55e", "code-tags", "", 0),
+        WatchQuickPick("study.pathology", "Study Pathology", "#acfe0e", "flask", "", 0),
+        WatchQuickPick("clinical.rounds", "Clinical Rounds", "#06b6d4", "stethoscope", "", 0),
+        WatchQuickPick("clinical.microscopy", "Microscope", "#6c63ff", "microscope", "", 0),
+        WatchQuickPick("reading.physical", "Physical Reading", "#f59e0b", "book-open-variant", "", 0),
+        WatchQuickPick("workout", "Workout", "#ef4444", "dumbbell", "", 0),
+        WatchQuickPick("sleep", "Sleep", "#1e3a8a", "sleep", "", 0),
+        WatchQuickPick("break.rest", "Rest", "#84cc16", "coffee", "", 0)
     )
 
     private fun c(hex: String): Int = Color.parseColor(hex)
@@ -160,6 +166,12 @@ object WatchMenuCache {
             ed.putString(KEY_MENU_MODE, mode)
         }
 
+        val prevTheme = prefs.getString(KEY_THEME_ID, "void") ?: "void"
+        val prevTitle = prefs.getString(KEY_ACTIVE_TITLE, "") ?: ""
+        val prevIcon = prefs.getString(KEY_ACTIVE_ICON, "") ?: ""
+        val prevIconPath = prefs.getString(KEY_ACTIVE_ICON_PATH, "") ?: ""
+        val prevColor = prefs.getString(KEY_ACTIVE_COLOR, "") ?: ""
+
         val theme = hubReply.optString("active_theme", "").trim().lowercase()
         if (theme.isNotEmpty()) {
             ed.putString(KEY_THEME_ID, theme)
@@ -175,11 +187,34 @@ object WatchMenuCache {
             ed.putString(KEY_ACTIVE_COLOR, activeColor)
         }
 
+        val activeIcon = hubReply.optString("active_icon", "").trim()
+        if (activeIcon.isNotEmpty()) {
+            ed.putString(KEY_ACTIVE_ICON, activeIcon)
+        }
+
+        val activeIconPath = hubReply.optString("active_icon_path", "").trim()
+        if (activeIconPath.isNotEmpty()) {
+            ed.putString(KEY_ACTIVE_ICON_PATH, activeIconPath)
+        } else if (activeIcon.isNotEmpty()) {
+            ed.remove(KEY_ACTIVE_ICON_PATH)
+        }
+
         val picksArr = hubReply.optJSONArray("watch_quick_picks")
         if (picksArr != null && picksArr.length() > 0) {
             ed.putString(KEY_QUICK_PICKS, picksArr.toString())
         }
         ed.apply()
+
+        WatchFaceState.syncUiFieldsFromHub(context, hubReply)
+
+        val changed = (theme.isNotEmpty() && theme != prevTheme) ||
+            (activeIcon.isNotEmpty() && activeIcon != prevIcon) ||
+            activeIconPath != prevIconPath ||
+            (activeTitle.isNotEmpty() && activeTitle != prevTitle) ||
+            (activeColor.isNotEmpty() && activeColor != prevColor)
+        if (changed) {
+            WatchFaceState.requestAllComplicationUpdates(context.applicationContext)
+        }
     }
 
     fun read(context: Context): WatchUiSnapshot {
@@ -188,6 +223,11 @@ object WatchMenuCache {
         val themeId = prefs.getString(KEY_THEME_ID, "void") ?: "void"
         val activeTitle = prefs.getString(KEY_ACTIVE_TITLE, "Kronis Ready") ?: "Kronis Ready"
         val activeColor = prefs.getString(KEY_ACTIVE_COLOR, "#6c63ff") ?: "#6c63ff"
+        val activeIcon = WatchMaterialIcons.resolveName(
+            prefs.getString(KEY_ACTIVE_ICON, ""),
+            activeTitle
+        )
+        val activeIconPath = prefs.getString(KEY_ACTIVE_ICON_PATH, "")?.trim().orEmpty()
 
         val picks = mutableListOf<WatchQuickPick>()
         val rawArr = prefs.getString(KEY_QUICK_PICKS, null)
@@ -200,8 +240,10 @@ object WatchMenuCache {
                     if (name.isEmpty()) continue
                     val label = obj.optString("label", name).trim().ifEmpty { name }
                     val color = obj.optString("color_hex", "#6c63ff").trim().ifEmpty { "#6c63ff" }
+                    val icon = WatchMaterialIcons.resolveName(obj.optString("icon", ""), name)
+                    val iconPath = obj.optString("icon_path", "").trim()
                     val count = obj.optInt("count", 0)
-                    picks.add(WatchQuickPick(name, label, color, count))
+                    picks.add(WatchQuickPick(name, label, color, icon, iconPath, count))
                 }
             } catch (_: Exception) {
             }
@@ -211,6 +253,8 @@ object WatchMenuCache {
             themeId = themeId,
             activeTitle = activeTitle,
             activeColorHex = activeColor,
+            activeIcon = activeIcon,
+            activeIconPath = activeIconPath,
             quickPicks = if (picks.isNotEmpty()) picks else defaultQuickPicks
         )
     }

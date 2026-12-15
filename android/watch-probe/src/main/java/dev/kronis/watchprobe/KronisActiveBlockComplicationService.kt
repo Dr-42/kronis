@@ -2,9 +2,12 @@ package dev.kronis.watchprobe
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.Icon
 import androidx.wear.watchface.complications.data.ComplicationData
 import androidx.wear.watchface.complications.data.ComplicationType
 import androidx.wear.watchface.complications.data.LongTextComplicationData
+import androidx.wear.watchface.complications.data.MonochromaticImage
 import androidx.wear.watchface.complications.data.PlainComplicationText
 import androidx.wear.watchface.complications.data.ShortTextComplicationData
 import androidx.wear.watchface.complications.datasource.ComplicationDataSourceService
@@ -46,12 +49,22 @@ class KronisActiveBlockComplicationService : ComplicationDataSourceService() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
+            val iconBmp = WatchMaterialIcons.renderBitmap(
+                icon = snap.activeIcon,
+                fallbackNameOrTitle = snap.activeTitle,
+                sizePx = 48,
+                color = Color.WHITE,
+                overridePath = snap.activeIconPath
+            )
+            val monoIcon = MonochromaticImage.Builder(Icon.createWithBitmap(iconBmp)).build()
+
             val data: ComplicationData? = when (request.complicationType) {
                 ComplicationType.LONG_TEXT -> LongTextComplicationData.Builder(
                     text = PlainComplicationText.Builder(mainText).build(),
                     contentDescription = PlainComplicationText.Builder("Kronis active block: $mainText").build()
                 )
                     .setTitle(PlainComplicationText.Builder(titleText).build())
+                    .setMonochromaticImage(monoIcon)
                     .setTapAction(tapAction)
                     .build()
 
@@ -62,6 +75,7 @@ class KronisActiveBlockComplicationService : ComplicationDataSourceService() {
                     contentDescription = PlainComplicationText.Builder("Kronis active block: $mainText").build()
                 )
                     .setTitle(PlainComplicationText.Builder(durStr.ifEmpty { gpsShort }).build())
+                    .setMonochromaticImage(monoIcon)
                     .setTapAction(tapAction)
                     .build()
 

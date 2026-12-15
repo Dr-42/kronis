@@ -51,7 +51,9 @@ class CollectorService : Service(), SensorEventListener {
         private const val DUMP_INTERVAL_IDLE_MS = 900_000L // 15 min when off-body/charging
         private const val DUMP_BACKOFF_MS = 300_000L
         private const val HR_SAMPLE_WINDOW_MS = 15_000L
-        private const val HR_CYCLE_INTERVAL_MS = 3_600_000L // Hourly passive-friendly HR probe
+        private const val HR_CYCLE_INTERVAL_MS = 900_000L // 15 min on-body passive-friendly HR probe
+        private const val HR_WAKE_COOLDOWN_MS = 300_000L // max 1 quick HR lock / 5 min on wake
+        private const val SCREEN_COMPLICATION_COOLDOWN_MS = 30_000L
         private const val IMU_BURST_WINDOW_MS = 10_000L // 10s passive accel+gyro capture burst
         private const val IMU_MOTION_COOLDOWN_MS = 180_000L // max 1 burst / 3 min on motion
         private const val IMU_PERIODIC_INTERVAL_MS = 600_000L // 10 min stationary baseline check
@@ -107,6 +109,12 @@ class CollectorService : Service(), SensorEventListener {
     @Volatile
     private var lastHrBpm: Double = 0.0
     @Volatile
+    private var lastHrSampleMs: Long = 0L
+    @Volatile
+    private var lastHrAttemptMs: Long = 0L
+    @Volatile
+    private var lastScreenRefreshMs: Long = 0L
+    @Volatile
     private var hrBurstValidCount: Int = 0
     @Volatile
     private var lastHubSuccessMs: Long = 0L
@@ -114,6 +122,8 @@ class CollectorService : Service(), SensorEventListener {
     private var lastStepCounterVal: Float = -1f
     @Volatile
     private var pendingStepsDelta: Long = 0L
+    @Volatile
+    private var unpushedStepsDelta: Long = 0L
     @Volatile
     private var latestHubReply: JSONObject? = null
 
@@ -151,6 +161,16 @@ class CollectorService : Service(), SensorEventListener {
                 put("state", state)
             }
             enqueueEvent(ev)
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                val now = System.currentTimeMillis()
+                if (!isOffBody && !isCharging && !hrActive && (now - lastHrAttemptMs >= HR_WAKE_COOLDOWN_MS)) {
+                    flushHandler?.post { startHeartRateBurst() }
+                }
+                if (now - lastScreenRefreshMs >= SCREEN_COMPLICATION_COOLDOWN_MS) {
+                    lastScreenRefreshMs = now
+                    WatchFaceState.requestAllComplicationUpdates(this@CollectorService)
+                }
+            }
         }
     }
 
@@ -487,6 +507,7 @@ class CollectorService : Service(), SensorEventListener {
         val handler = sensorHandler ?: return
         val hrSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE) ?: return
         hrBurstValidCount = 0
+        lastHrAttemptMs = System.currentTimeMillis()
         if (sensorManager.registerListener(this, hrSensor, SensorManager.SENSOR_DELAY_NORMAL, 0, handler)) {
             hrActive = true
             flushHandler?.removeCallbacks(hrStopRunnable)
@@ -571,6 +592,7 @@ class CollectorService : Service(), SensorEventListener {
             val hr = event.values[0].toDouble()
             if (hr > 0.0) {
                 lastHrBpm = hr
+                lastHrSampleMs = System.currentTimeMillis()
                 hrBurstValidCount += 1
                 WatchFaceState.updateFromCollector(
                     context = this,
@@ -580,7 +602,7 @@ class CollectorService : Service(), SensorEventListener {
                     gpsMode = currentGpsMode(),
                     syncOk = latestHubReply != null,
                     hubReply = null,
-                    broadcastComplications = false
+                    broadcastComplications = true
                 )
                 // Early-exit PPG LED once 2 valid samples lock to conserve battery
                 if (hrActive && hrBurstValidCount >= 2) {
@@ -590,7 +612,23 @@ class CollectorService : Service(), SensorEventListener {
         } else if (kind == "steps" && event.values.isNotEmpty()) {
             val total = event.values[0]
             if (lastStepCounterVal >= 0f && total > lastStepCounterVal) {
-                pendingStepsDelta += (total - lastStepCounterVal).toLong()
+                val delta = (total - lastStepCounterVal).toLong()
+                pendingStepsDelta += delta
+                unpushedStepsDelta += delta
+                if (unpushedStepsDelta >= 15L) {
+                    val pushDelta = unpushedStepsDelta
+                    unpushedStepsDelta = 0L
+                    WatchFaceState.updateFromCollector(
+                        context = this,
+                        hrBpm = null,
+                        batteryPct = lastBatterySentPct.takeIf { it >= 0 },
+                        localStepsDelta = pushDelta,
+                        gpsMode = currentGpsMode(),
+                        syncOk = latestHubReply != null,
+                        hubReply = null,
+                        broadcastComplications = true
+                    )
+                }
             }
             lastStepCounterVal = total
         }
@@ -701,9 +739,12 @@ class CollectorService : Service(), SensorEventListener {
                 WatchMenuCache.updateFromHubReply(this, latestAlert)
                 updateWatchGpsPolicy(latestAlert)
                 handleHubAlert(latestAlert)
+                val freshLocalHr = lastHrBpm.takeIf {
+                    it > 0.0 && (System.currentTimeMillis() - lastHrSampleMs) < 300_000L
+                }
                 WatchFaceState.updateFromCollector(
                     context = this,
-                    hrBpm = lastHrBpm.takeIf { it > 0.0 },
+                    hrBpm = freshLocalHr,
                     batteryPct = lastBatterySentPct.takeIf { it >= 0 },
                     localStepsDelta = pendingStepsDelta,
                     gpsMode = currentGpsMode(),
@@ -712,6 +753,7 @@ class CollectorService : Service(), SensorEventListener {
                     broadcastComplications = true
                 )
                 pendingStepsDelta = 0L
+                unpushedStepsDelta = 0L
                 Log.i(TAG, "Log dumped & reset (remaining=${logBuffer.sizeBytes()} B)")
             }
             return true

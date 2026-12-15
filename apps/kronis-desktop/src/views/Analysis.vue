@@ -58,6 +58,7 @@
           <div v-for="row in summary.breakdown" :key="row.activity_type" class="bd-row">
             <span class="bd-name">
               <span class="bd-dot" :style="{ background: colorFor(row.activity_type) }"></span>
+              <activity-icon :name="iconFor(row.activity_type)" :iconPath="iconPathFor(row.activity_type)" :size="13" :style="{ color: colorFor(row.activity_type) }" />
               {{ labelFor(row.activity_type) }}
             </span>
             <span class="mono bd-val">
@@ -196,6 +197,7 @@
             <div v-for="ap in healthTelemetry.activity_physiology" :key="'ap-' + ap.activity_type" class="bd-row">
               <span class="bd-name">
                 <span class="bd-dot" :style="{ background: colorFor(ap.activity_type) }"></span>
+                <activity-icon :name="iconFor(ap.activity_type)" :iconPath="iconPathFor(ap.activity_type)" :size="13" :style="{ color: colorFor(ap.activity_type) }" />
                 {{ labelFor(ap.activity_type) }}
               </span>
               <span class="mono bd-val">
@@ -245,6 +247,7 @@ import TrendChart from '../components/charts/TrendChart.vue';
 import HealthTrendChart from '../components/charts/HealthTrendChart.vue';
 import HeartRateTelemetryChart from '../components/charts/HeartRateTelemetryChart.vue';
 import ErrorDisplay from '../components/subviews/ErrorDisplay.vue';
+import ActivityIcon from '../components/common/ActivityIcon.vue';
 import {
   ActivityTypeDto,
   AnalysisSummary,
@@ -254,6 +257,8 @@ import {
   HomeStateDto,
   WorkoutWithRouteDto,
   activityColor,
+  activityIcon,
+  activityIconPath,
   activityLabel,
   formatDurationMs,
   formatError,
@@ -268,6 +273,7 @@ export default defineComponent({
     HealthTrendChart,
     HeartRateTelemetryChart,
     ErrorDisplay,
+    ActivityIcon,
   },
   data() {
     const now = Date.now();
@@ -449,6 +455,12 @@ export default defineComponent({
     },
     colorFor(name: string): string {
       return activityColor(this.activityTypes, name);
+    },
+    iconFor(name: string): string {
+      return activityIcon(this.activityTypes, name);
+    },
+    iconPathFor(name: string): string {
+      return activityIconPath(this.activityTypes, name) || '';
     },
     labelFor(name: string): string {
       return activityLabel(this.activityTypes, name);

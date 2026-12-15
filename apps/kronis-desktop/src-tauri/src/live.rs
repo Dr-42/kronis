@@ -11,7 +11,7 @@ use chrono::{Local, TimeZone, Timelike};
 use ed25519_dalek::SigningKey;
 use kronis_ai::{
     build_system_one_request, evaluate_pattern_snapshot, extract_windows, load_choice_options,
-    score_decision_candidates, ContextSignals, DecisionScorer, FeedbackRecord,
+    score_decision_candidates, ContextSignals, DecisionScorer, FeatureWindow, FeedbackRecord,
     SystemOneDecisionResponse, TelemetryEvent as AiEvent, WindowConfig,
 };
 use kronis_core::{
@@ -42,7 +42,8 @@ use crate::{
     health_analytics::upsert_local_health_rollups,
     sun::{cached_sun_hours_or_fallback, refresh_sun_cache},
     theme::{
-        default_system_one_url, load_mesh_config_file, load_settings_file, resolve_effective_theme,
+        default_system_one_url, detect_ai_tier_and_role, fallback_ai_tier_for_device,
+        load_mesh_config_file, load_settings_file, resolve_effective_theme,
         resolve_effective_watch_menu_mode, save_settings_file, StaticSafeZone,
     },
 };
@@ -51,6 +52,8 @@ const ROLLING_WINDOW_CAP: usize = 6_000;
 const INFERENCE_DEDUP_MS: i64 = 60_000;
 const STATE_HEARTBEAT_MS: i64 = 180_000;
 const PRESENCE_WRITE_THROTTLE_MS: i64 = 8_000;
+const AI_HEARTBEAT_WRITE_THROTTLE_MS: i64 = 20_000;
+const AI_LEADER_TTL_MS: i64 = 65_000;
 const PRIORITY_GRACE_MS: i64 = 8_000;
 const AUTO_SYNC_INTERVAL_MS: i64 = 4_000;
 
@@ -149,6 +152,32 @@ pub struct DevicePresenceDto {
     pub is_self: bool,
     pub is_priority: bool,
     pub sync_addr: Option<String>,
+    #[serde(default)]
+    pub ai_tier: u16,
+    #[serde(default)]
+    pub is_ai_leader: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeshTelemetryContext {
+    pub captured_at_ms: i64,
+    pub location_zone: String,
+    pub active_app: Option<String>,
+    pub screen_locked: bool,
+    pub digital_absent: bool,
+    pub is_night: bool,
+    #[serde(default)]
+    pub windows: Vec<FeatureWindow>,
+}
+
+#[derive(Debug, Clone)]
+struct ElectedAiLeader {
+    device_id: String,
+    device_name: String,
+    ai_tier: u16,
+    self_tier: u16,
+    is_self: bool,
+    remote_contexts: Vec<(i64, MeshTelemetryContext)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -216,6 +245,16 @@ pub struct LiveTelemetryDto {
     pub ai_backend: Option<String>,
     #[serde(default)]
     pub top_pattern_matches: Vec<PatternCandidateDto>,
+    #[serde(default)]
+    pub self_ai_tier: u16,
+    #[serde(default)]
+    pub ai_leader_device_id: Option<String>,
+    #[serde(default)]
+    pub ai_leader_device_name: Option<String>,
+    #[serde(default)]
+    pub ai_leader_tier: Option<u16>,
+    #[serde(default)]
+    pub is_this_device_ai_leader: bool,
 }
 
 pub struct LiveRuntime {
@@ -235,6 +274,8 @@ pub struct LiveRuntime {
     last_inference_by_label: Mutex<HashMap<String, i64>>,
     last_ai_signature: Mutex<(String, i64)>,
     presence_last_write_ms: Mutex<HashMap<String, i64>>,
+    last_ai_heartbeat_ms: Mutex<i64>,
+    local_telemetry_context: Mutex<Option<MeshTelemetryContext>>,
     alert_first_seen_ms: Mutex<HashMap<String, i64>>,
     alert_notified_os: Mutex<HashSet<String>>,
     active_linux_notifs: Mutex<HashMap<String, u32>>,
@@ -286,6 +327,8 @@ impl LiveRuntime {
             last_inference_by_label: Mutex::new(HashMap::new()),
             last_ai_signature: Mutex::new((String::new(), 0)),
             presence_last_write_ms: Mutex::new(HashMap::new()),
+            last_ai_heartbeat_ms: Mutex::new(0),
+            local_telemetry_context: Mutex::new(None),
             alert_first_seen_ms: Mutex::new(HashMap::new()),
             alert_notified_os: Mutex::new(HashSet::new()),
             active_linux_notifs: Mutex::new(HashMap::new()),
@@ -403,6 +446,30 @@ impl LiveRuntime {
         let owner = self.owner.lock().await.clone();
         let space = self.space.lock().await.clone();
         let settings = load_settings_file(&self.data_dir);
+        let (ai_tier, ai_role) = if device_id == self.device_id {
+            detect_ai_tier_and_role(&settings, device_kind, device_name)
+        } else {
+            fallback_ai_tier_for_device(device_kind, device_name)
+        };
+        let telemetry_context = if device_id == self.device_id {
+            self.local_telemetry_context
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|c| serde_json::to_value(c).ok())
+        } else {
+            None
+        };
+        let existing_hb = if device_id == self.device_id {
+            Some(now)
+        } else {
+            let db = self.db.lock().await;
+            db.get_node(&format!("presence-{owner}-{device_id}"))
+                .ok()
+                .flatten()
+                .and_then(|n| serde_json::from_value::<DevicePresencePayload>(n.payload).ok())
+                .and_then(|p| p.ai_heartbeat_ms)
+        };
         let payload = DevicePresencePayload {
             device_id: device_id.to_string(),
             device_name: device_name.to_string(),
@@ -410,6 +477,10 @@ impl LiveRuntime {
             last_active_ms: now,
             sync_addr,
             location_zone: Some(settings.location_zone),
+            ai_tier: Some(ai_tier),
+            ai_role: Some(ai_role.to_string()),
+            ai_heartbeat_ms: existing_hb,
+            telemetry_context,
         };
         let Ok(val) = serde_json::to_value(&payload) else {
             return false;
@@ -433,8 +504,198 @@ impl LiveRuntime {
                 .lock()
                 .await
                 .insert(device_id.to_string(), now);
+            if device_id == self.device_id {
+                *self.last_ai_heartbeat_ms.lock().await = now;
+            }
         }
         ok
+    }
+
+    async fn refresh_local_telemetry_context(&self, ctx: &DetectedContext) -> bool {
+        let now = now_ms();
+        let events: Vec<AiEvent> = {
+            let mut buf = self.rolling_events.lock().await;
+            let cutoff = now - 900_000;
+            while let Some(front) = buf.front() {
+                if front.ts_ms < cutoff {
+                    buf.pop_front();
+                } else {
+                    break;
+                }
+            }
+            buf.iter().cloned().collect()
+        };
+        let mut windows = if !events.is_empty() {
+            extract_windows(
+                &events,
+                &WindowConfig {
+                    window_ms: 5_000,
+                    step_ms: 2_500,
+                },
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if windows.len() > 4 {
+            let drop_cnt = windows.len() - 4;
+            windows.drain(0..drop_cnt);
+        }
+        let digital_absent = ctx.screen_locked || ctx.active_app.is_none();
+        let next = MeshTelemetryContext {
+            captured_at_ms: now,
+            location_zone: ctx.location_zone.clone(),
+            active_app: ctx.active_app.clone(),
+            screen_locked: ctx.screen_locked,
+            digital_absent,
+            is_night: ctx.is_night,
+            windows,
+        };
+        let mut guard = self.local_telemetry_context.lock().await;
+        let meaningful_change = match guard.as_ref() {
+            None => true,
+            Some(prev) => {
+                prev.active_app != next.active_app
+                    || prev.screen_locked != next.screen_locked
+                    || prev.location_zone != next.location_zone
+                    || prev.windows.len() != next.windows.len()
+                    || prev.windows.last().map(|w| w.end_ms) != next.windows.last().map(|w| w.end_ms)
+            }
+        };
+        *guard = Some(next);
+        meaningful_change
+    }
+
+    async fn touch_ai_heartbeat_if_due(&self, force: bool) -> bool {
+        let now = now_ms();
+        if !force {
+            let prev = *self.last_ai_heartbeat_ms.lock().await;
+            if now - prev < AI_HEARTBEAT_WRITE_THROTTLE_MS {
+                return false;
+            }
+        }
+        let owner = self.owner.lock().await.clone();
+        let space = self.space.lock().await.clone();
+        let settings = load_settings_file(&self.data_dir);
+        let (ai_tier, ai_role) =
+            detect_ai_tier_and_role(&settings, &self.device_kind, &self.device_name);
+        let telemetry_context = self
+            .local_telemetry_context
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|c| serde_json::to_value(c).ok());
+        let node_id = format!("presence-{owner}-{}", self.device_id);
+        let ok = {
+            let db = self.db.lock().await;
+            let existing = db
+                .get_node(&node_id)
+                .ok()
+                .flatten()
+                .and_then(|n| serde_json::from_value::<DevicePresencePayload>(n.payload).ok());
+            let prev_last_active = existing.as_ref().map(|p| p.last_active_ms).unwrap_or(now);
+            let prev_sync_addr = existing
+                .and_then(|p| p.sync_addr)
+                .or_else(|| Some("0.0.0.0:11204".to_string()));
+            let payload = DevicePresencePayload {
+                device_id: self.device_id.clone(),
+                device_name: self.device_name.clone(),
+                device_kind: self.device_kind.clone(),
+                last_active_ms: prev_last_active,
+                sync_addr: prev_sync_addr,
+                location_zone: Some(settings.location_zone),
+                ai_tier: Some(ai_tier),
+                ai_role: Some(ai_role.to_string()),
+                ai_heartbeat_ms: Some(now),
+                telemetry_context,
+            };
+            let Ok(val) = serde_json::to_value(&payload) else {
+                return false;
+            };
+            let node = Node {
+                id: node_id,
+                kind: "DevicePresence".to_string(),
+                space,
+                owner,
+                created_at: now,
+                updated_at: now,
+                deleted: false,
+                payload: val,
+            };
+            db.upsert_node(&node).is_ok()
+        };
+        if ok {
+            *self.last_ai_heartbeat_ms.lock().await = now;
+        }
+        ok
+    }
+
+    async fn elect_ai_leader(&self) -> ElectedAiLeader {
+        let now = now_ms();
+        let space = self.space.lock().await.clone();
+        let settings = load_settings_file(&self.data_dir);
+        let (self_tier, _) =
+            detect_ai_tier_and_role(&settings, &self.device_kind, &self.device_name);
+
+        let presence_nodes = {
+            let db = self.db.lock().await;
+            db.list_nodes_by_kind("DevicePresence", &space)
+                .unwrap_or_default()
+        };
+
+        let mut candidates: Vec<(u16, String, String)> = vec![(
+            self_tier,
+            self.device_id.clone(),
+            self.device_name.clone(),
+        )];
+        let mut remote_contexts: Vec<(i64, MeshTelemetryContext)> = Vec::new();
+
+        for node in presence_nodes {
+            let Ok(p) = serde_json::from_value::<DevicePresencePayload>(node.payload) else {
+                continue;
+            };
+            if p.device_id == self.device_id {
+                continue;
+            }
+            let hb = p.ai_heartbeat_ms.unwrap_or(p.last_active_ms);
+            if now - hb > AI_LEADER_TTL_MS {
+                continue;
+            }
+            if let Some(ctx_val) = p.telemetry_context
+                && let Ok(ctx) = serde_json::from_value::<MeshTelemetryContext>(ctx_val)
+                && now - ctx.captured_at_ms <= 90_000
+                && !ctx.windows.is_empty()
+            {
+                remote_contexts.push((p.last_active_ms.max(ctx.captured_at_ms), ctx));
+            }
+            if p.sync_addr.is_some() || p.ai_heartbeat_ms.is_some() {
+                let tier = p.ai_tier.unwrap_or_else(|| {
+                    fallback_ai_tier_for_device(&p.device_kind, &p.device_name).0
+                });
+                if tier > 10 {
+                    candidates.push((tier, p.device_id, p.device_name));
+                }
+            }
+        }
+
+        // Highest tier wins deterministically (NixOS GPU 300 > Phone NPU 200 > Desktop CPU 100);
+        // break equal-tier ties deterministically by lexicographically smallest device_id.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let (leader_tier, leader_id, leader_name) = candidates.into_iter().next().unwrap_or((
+            self_tier,
+            self.device_id.clone(),
+            self.device_name.clone(),
+        ));
+        remote_contexts.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        ElectedAiLeader {
+            is_self: leader_id == self.device_id,
+            device_id: leader_id,
+            device_name: leader_name,
+            ai_tier: leader_tier,
+            self_tier,
+            remote_contexts,
+        }
     }
 
     pub async fn sync_peers_now(&self) -> usize {
@@ -555,6 +816,7 @@ impl LiveRuntime {
         let (batch_count, _event_count, created_from_watch) =
             self.ingest_new_jsonl_lines().await;
         let ctx = detect_device_context(&self.data_dir).await;
+        let ctx_changed = self.refresh_local_telemetry_context(&ctx).await;
 
         let mut presence_dirty = false;
         if !ctx.screen_locked && ctx.active_app.is_some() {
@@ -564,31 +826,16 @@ impl LiveRuntime {
                     &self.device_name,
                     &self.device_kind,
                     Some("0.0.0.0:11204".to_string()),
-                    false,
+                    ctx_changed,
                 )
                 .await;
         } else {
-            // Ensure local node is registered at least once
-            let exists = self
-                .presence_last_write_ms
-                .lock()
-                .await
-                .contains_key(&self.device_id);
-            if !exists {
-                presence_dirty |= self
-                    .touch_device_presence(
-                        &self.device_id,
-                        &self.device_name,
-                        &self.device_kind,
-                        Some("0.0.0.0:11204".to_string()),
-                        true,
-                    )
-                    .await;
-            }
+            // Keep AI liveness & telemetry context synced cleanly without bumping active UI priority.
+            presence_dirty |= self.touch_ai_heartbeat_if_due(ctx_changed).await;
         }
 
         let updated_inference = self
-            .evaluate_ai(ctx, force_inference || batch_count > 0, force_inference)
+            .evaluate_ai(ctx, force_inference || batch_count > 0 || ctx_changed, force_inference)
             .await;
 
         let now = now_ms();
@@ -1191,17 +1438,24 @@ impl LiveRuntime {
         let day_span = (day_end_ms - day_start_ms).max(1) as f64;
         let latest_hr_bpm = self.status.lock().await.latest_hr_bpm;
 
-        let (daily_health, rolling_blocks, type_colors, active_theme, watch_menu_mode, watch_quick_picks) = {
+        let (daily_health, rolling_blocks, type_colors, type_icons, type_icon_paths, active_theme, watch_menu_mode, watch_quick_picks) = {
             let db = self.db.lock().await;
             let health = db.get_or_default_daily_health(&space, &today_str);
             let blocks = db
                 .query_timeblocks_overlapping(rolling_start_ms, now.max(day_end_ms), &space)
                 .unwrap_or_default();
             let mut colors: HashMap<String, String> = HashMap::new();
+            let mut icons: HashMap<String, String> = HashMap::new();
+            let mut icon_paths: HashMap<String, String> = HashMap::new();
             if let Ok(nodes) = db.list_nodes_by_kind("ActivityType", &space) {
                 for n in nodes {
                     if let Ok(p) = serde_json::from_value::<ActivityTypePayload>(n.payload) {
-                        colors.insert(p.name, p.color_hex);
+                        let fallback_icon = kronis_core::ontology::default_icon_for_activity(&p.name).to_string();
+                        colors.insert(p.name.clone(), p.color_hex);
+                        icons.insert(p.name.clone(), p.icon.unwrap_or(fallback_icon));
+                        if let Some(ip) = p.icon_path.filter(|s| !s.trim().is_empty()) {
+                            icon_paths.insert(p.name, ip);
+                        }
                     }
                 }
             }
@@ -1216,10 +1470,12 @@ impl LiveRuntime {
                     name: dto.name,
                     label: dto.label,
                     color_hex: dto.color_hex,
+                    icon: dto.icon,
+                    icon_path: dto.icon_path,
                     count,
                 })
                 .collect();
-            (health, blocks, colors, theme, menu_mode, picks)
+            (health, blocks, colors, icons, icon_paths, theme, menu_mode, picks)
         };
         let sun = cached_sun_hours_or_fallback();
         let sunrise_frac = ((sun.sunrise_ms - day_start_ms) as f64 / day_span).clamp(0.0, 1.0);
@@ -1266,7 +1522,7 @@ impl LiveRuntime {
             }
         }
 
-        let (active_title, active_color, active_start_ms) = match active_tb {
+        let (active_title, active_color, active_icon, active_icon_path, active_start_ms) = match active_tb {
             Some(ref tb) => (
                 Some(tb.payload.title.clone()),
                 Some(
@@ -1275,9 +1531,19 @@ impl LiveRuntime {
                         .cloned()
                         .unwrap_or_else(|| "#6c63ff".to_string()),
                 ),
+                Some(
+                    type_icons
+                        .get(&tb.payload.activity_type)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            kronis_core::ontology::default_icon_for_activity(&tb.payload.activity_type)
+                                .to_string()
+                        }),
+                ),
+                type_icon_paths.get(&tb.payload.activity_type).cloned(),
                 Some(tb.payload.start_ms),
             ),
-            None => (None, None, None),
+            None => (None, None, None, None, None),
         };
 
         let hint = HubGpsHint {
@@ -1288,6 +1554,8 @@ impl LiveRuntime {
             phone_gps_last_ms: last_phone_ms,
             active_title,
             active_color,
+            active_icon,
+            active_icon_path,
             active_start_ms,
             daily_steps: daily_health.steps,
             daily_kcal: daily_health.active_kcal,
@@ -1369,46 +1637,84 @@ impl LiveRuntime {
             buf.iter().cloned().collect()
         };
 
-        let digital_absent = ctx.screen_locked || ctx.active_app.is_none();
+        let local_digital_absent = ctx.screen_locked || ctx.active_app.is_none();
         let settings = load_settings_file(&self.data_dir);
+        let leader = self.elect_ai_leader().await;
 
         {
             let mut st = self.status.lock().await;
             st.context_zone = ctx.location_zone.clone();
             st.context_app = ctx.active_app.clone();
             st.screen_locked = ctx.screen_locked;
-            st.digital_absent = digital_absent;
+            st.digital_absent = local_digital_absent;
             st.ai_backend = Some(settings.ai_backend.clone());
+            st.self_ai_tier = leader.self_tier;
+            st.ai_leader_device_id = Some(leader.device_id.clone());
+            st.ai_leader_device_name = Some(leader.device_name.clone());
+            st.ai_leader_tier = Some(leader.ai_tier);
+            st.is_this_device_ai_leader = leader.is_self;
         }
 
-        if events.is_empty() || !run_inference {
+        // Single-device AI per mesh: non-leader nodes skip clustering & System-1 inference
+        // while a preferred peer (NixOS > Phone NPU > Laptop CPU) is online.
+        if !leader.is_self {
             return false;
         }
 
-        let Ok(windows) = extract_windows(
-            &events,
-            &WindowConfig {
-                window_ms: 5_000,
-                step_ms: 2_500,
-            },
-        ) else {
-            return false;
+        let local_windows = if !events.is_empty() {
+            extract_windows(
+                &events,
+                &WindowConfig {
+                    window_ms: 5_000,
+                    step_ms: 2_500,
+                },
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        if windows.is_empty() {
+        let local_last_ts = local_windows.last().map(|w| w.end_ms).unwrap_or(0);
+        let remote_best = leader
+            .remote_contexts
+            .into_iter()
+            .find(|(_, rc)| !rc.windows.is_empty());
+
+        let has_fresh_remote = remote_best
+            .as_ref()
+            .map(|(rts, _)| local_windows.is_empty() || *rts > local_last_ts)
+            .unwrap_or(false);
+
+        if !run_inference && !has_fresh_remote {
             return false;
         }
+
+        let (windows, signals, digital_absent) = if has_fresh_remote {
+            let (_, rc) = remote_best.expect("checked above");
+            let sig = ContextSignals {
+                location_zone: Some(rc.location_zone),
+                active_app: rc.active_app,
+                is_night: rc.is_night,
+                nearby_tools: Vec::new(),
+                motion_hint: None,
+            };
+            (rc.windows, sig, rc.digital_absent)
+        } else {
+            if local_windows.is_empty() {
+                return false;
+            }
+            let sig = ContextSignals {
+                location_zone: Some(ctx.location_zone.clone()),
+                active_app: ctx.active_app.clone(),
+                is_night: ctx.is_night,
+                nearby_tools: Vec::new(),
+                motion_hint: None,
+            };
+            (local_windows, sig, local_digital_absent)
+        };
 
         let latest = &windows[windows.len() - 1];
         let mut features = latest.features.clone();
         features.digital_absent = digital_absent;
-
-        let signals = ContextSignals {
-            location_zone: Some(ctx.location_zone.clone()),
-            active_app: ctx.active_app.clone(),
-            is_night: ctx.is_night,
-            nearby_tools: Vec::new(),
-            motion_hint: None,
-        };
 
         let owner = self.owner.lock().await.clone();
         let space = self.space.lock().await.clone();
@@ -1615,15 +1921,20 @@ impl LiveRuntime {
             (active, pending, presences)
         };
 
-        let mut devices: Vec<(String, String, String, i64, Option<String>)> = Vec::new();
+        let ai_leader = self.elect_ai_leader().await;
+        let mut devices: Vec<(String, String, String, i64, Option<String>, u16)> = Vec::new();
         for node in presence_nodes {
             if let Ok(p) = serde_json::from_value::<DevicePresencePayload>(node.payload) {
+                let tier = p.ai_tier.unwrap_or_else(|| {
+                    fallback_ai_tier_for_device(&p.device_kind, &p.device_name).0
+                });
                 devices.push((
                     p.device_id,
                     p.device_name,
                     p.device_kind,
                     p.last_active_ms,
                     p.sync_addr,
+                    tier,
                 ));
             }
         }
@@ -1645,6 +1956,8 @@ impl LiveRuntime {
                 is_self: d.0 == self.device_id,
                 is_priority: priority_id.as_deref() == Some(d.0.as_str()),
                 sync_addr: d.4.clone(),
+                ai_tier: d.5,
+                is_ai_leader: ai_leader.device_id == d.0,
             })
             .collect();
 
@@ -1728,13 +2041,21 @@ impl LiveRuntime {
         let mut changed = false;
         {
             let mut st = self.status.lock().await;
-            if st.pending_alert != next_alert || st.devices != device_dtos {
+            if st.pending_alert != next_alert
+                || st.devices != device_dtos
+                || st.ai_leader_device_id.as_deref() != Some(ai_leader.device_id.as_str())
+            {
                 changed = true;
             }
             st.priority_device_id = priority_id;
             st.priority_device_name = priority_name;
             st.pending_alert = next_alert.clone();
             st.devices = device_dtos;
+            st.self_ai_tier = ai_leader.self_tier;
+            st.ai_leader_device_id = Some(ai_leader.device_id);
+            st.ai_leader_device_name = Some(ai_leader.device_name);
+            st.ai_leader_tier = Some(ai_leader.ai_tier);
+            st.is_this_device_ai_leader = ai_leader.is_self;
         }
         if changed {
             self.emit_event("kronis-block-alert", &next_alert);
@@ -2883,4 +3204,101 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn single_mesh_ai_leader_prefers_nixos_then_phone_then_cpu() {
+        let dir = std::env::temp_dir().join(format!("kronis-ai-elect-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Mutex::new(KronisDb::open(&dir.join("kronis.db")).unwrap()));
+        {
+            let lock = db.lock().await;
+            lock.seed_day_one("dr42", "private").unwrap();
+        }
+        let owner = Arc::new(Mutex::new("dr42".to_string()));
+        let space = Arc::new(Mutex::new("private".to_string()));
+        let key = Arc::new(SigningKey::from_bytes(&[7u8; 32]));
+        let rt = LiveRuntime::new(
+            dir.clone(),
+            db.clone(),
+            owner,
+            space,
+            key,
+            "dev-fedora".to_string(),
+            "saheli-lappy".to_string(),
+            "desktop".to_string(),
+            "127.0.0.1:11210".to_string(),
+            "home".to_string(),
+        );
+        let now = now_ms();
+
+        // Phone (200) and NixOS (300) both live -> NixOS wins
+        for (id, name, kind, tier, hb) in [
+            ("dev-phone", "Nothing Phone 3a", "phone", 200u16, now),
+            ("dev-nixos", "nixos", "desktop", 300u16, now),
+        ] {
+            let payload = DevicePresencePayload {
+                device_id: id.to_string(),
+                device_name: name.to_string(),
+                device_kind: kind.to_string(),
+                last_active_ms: now - 120_000,
+                sync_addr: Some("0.0.0.0:11204".to_string()),
+                location_zone: Some("home".to_string()),
+                ai_tier: Some(tier),
+                ai_role: None,
+                ai_heartbeat_ms: Some(hb),
+                telemetry_context: None,
+            };
+            let node = Node {
+                id: format!("presence-dr42-{id}"),
+                kind: "DevicePresence".to_string(),
+                space: "private".to_string(),
+                owner: "dr42".to_string(),
+                created_at: now,
+                updated_at: now,
+                deleted: false,
+                payload: serde_json::to_value(payload).unwrap(),
+            };
+            db.lock().await.upsert_node(&node).unwrap();
+        }
+
+        let elected = rt.elect_ai_leader().await;
+        assert_eq!(elected.device_id, "dev-nixos");
+        assert!(!elected.is_self);
+
+        // When NixOS heartbeat expires, Phone NPU (200) takes over
+        let stale_nix = DevicePresencePayload {
+            device_id: "dev-nixos".to_string(),
+            device_name: "nixos".to_string(),
+            device_kind: "desktop".to_string(),
+            last_active_ms: now - 300_000,
+            sync_addr: Some("0.0.0.0:11204".to_string()),
+            location_zone: Some("home".to_string()),
+            ai_tier: Some(300),
+            ai_role: Some("nixos_gpu".to_string()),
+            ai_heartbeat_ms: Some(now - AI_LEADER_TTL_MS - 5_000),
+            telemetry_context: None,
+        };
+        let nix_node = Node {
+            id: "presence-dr42-dev-nixos".to_string(),
+            kind: "DevicePresence".to_string(),
+            space: "private".to_string(),
+            owner: "dr42".to_string(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            payload: serde_json::to_value(stale_nix).unwrap(),
+        };
+        db.lock().await.upsert_node(&nix_node).unwrap();
+
+        let failover_phone = rt.elect_ai_leader().await;
+        assert_eq!(failover_phone.device_id, "dev-phone");
+        assert!(!failover_phone.is_self);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -129,8 +129,20 @@ pub struct ActivityTypeDto {
     pub name: String,
     pub label: String,
     pub color_hex: String,
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
     pub parent: Option<String>,
     pub context_group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedWebIconDto {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub source_url: String,
+    pub downloaded_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,11 +318,19 @@ pub fn collect_activity_types_with_counts(
     for n in nodes {
         if let Ok(payload) = serde_json::from_value::<ActivityTypePayload>(n.payload) {
             let label = human_activity_label(&payload.name);
+            let icon = payload
+                .icon
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    kronis_core::ontology::default_icon_for_activity(&payload.name).to_string()
+                });
             let dto = ActivityTypeDto {
                 id: n.id,
                 name: payload.name.clone(),
                 label,
                 color_hex: payload.color_hex,
+                icon: Some(icon),
+                icon_path: payload.icon_path,
                 parent: payload.parent,
                 context_group: payload.context_group,
             };
@@ -524,6 +544,8 @@ pub async fn switch_timeblock(
     };
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(res)
@@ -559,6 +581,8 @@ pub async fn split_timeblock(
     };
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(SplitResultDto { before, after })
@@ -593,15 +617,326 @@ pub async fn adjust_timeblock(
     };
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(res)
+}
+
+fn sanitize_material_icon(raw: Option<String>, activity_name: &str) -> String {
+    raw.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+        .unwrap_or_else(|| kronis_core::ontology::default_icon_for_activity(activity_name).to_string())
+}
+
+fn sanitize_svg_path_data(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("SVG path data must be 1..8192 bytes".to_string());
+    }
+    let mut saw_cmd = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() || matches!(ch, '.' | ',' | '-' | '+' | ' ' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        if matches!(
+            ch,
+            'M' | 'm'
+                | 'L'
+                | 'l'
+                | 'H'
+                | 'h'
+                | 'V'
+                | 'v'
+                | 'C'
+                | 'c'
+                | 'S'
+                | 's'
+                | 'Q'
+                | 'q'
+                | 'T'
+                | 't'
+                | 'A'
+                | 'a'
+                | 'Z'
+                | 'z'
+        ) {
+            saw_cmd = true;
+            continue;
+        }
+        return Err(format!("Unsupported character '{ch}' in SVG path data"));
+    }
+    if !saw_cmd {
+        return Err("SVG path missing drawing commands".to_string());
+    }
+    Ok(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn extract_svg_paths_from_xml(svg_text: &str) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::new();
+    let lower = svg_text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<path") {
+        let tag_start = cursor + rel;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag = &svg_text[tag_start..tag_start + tag_end_rel + 1];
+        let tag_lower = &lower[tag_start..tag_start + tag_end_rel + 1];
+        for pat in [" d=\"", " d='", "\td=\"", "\nd=\""] {
+            if let Some(d_pos) = tag_lower.find(pat) {
+                let quote = pat.chars().last().unwrap_or('"');
+                let val_start = d_pos + pat.len();
+                if let Some(val_end_rel) = tag[val_start..].find(quote) {
+                    let raw_d = &tag[val_start..val_start + val_end_rel];
+                    if let Ok(clean) = sanitize_svg_path_data(raw_d) {
+                        parts.push(clean);
+                    }
+                    break;
+                }
+            }
+        }
+        cursor = tag_start + tag_end_rel + 1;
+    }
+    if parts.is_empty() {
+        return Err("No valid <path d=\"...\"> found inside downloaded SVG".to_string());
+    }
+    let joined = parts.join(" ");
+    sanitize_svg_path_data(&joined)
+}
+
+fn custom_icons_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("custom_icons.json")
+}
+
+fn load_custom_icons_map(data_dir: &Path) -> HashMap<String, CachedWebIconDto> {
+    let path = custom_icons_cache_path(data_dir);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, CachedWebIconDto>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_custom_icons_map(
+    data_dir: &Path,
+    map: &HashMap<String, CachedWebIconDto>,
+) -> Result<(), String> {
+    let path = custom_icons_cache_path(data_dir);
+    let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+async fn validate_public_https_svg_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Only https:// URLs are allowed for fetching icons".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+        return Err("Local/private hosts cannot be fetched".to_string());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err("Refusing private or loopback target address".to_string());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn normalize_mdi_slug(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(".svg");
+    let lower = trimmed.to_ascii_lowercase();
+    let slug = lower
+        .strip_prefix("mdi:")
+        .or_else(|| lower.strip_prefix("mdi-"))
+        .unwrap_or(&lower);
+    slug.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn extract_mdi_slug_from_page_url(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.contains("pictogrammers.com") || host.contains("materialdesignicons.com") {
+        let segs: Vec<&str> = parsed.path_segments()?.collect();
+        if let Some(pos) = segs.iter().position(|s| *s == "icon")
+            && let Some(slug) = segs.get(pos + 1)
+        {
+            let clean = normalize_mdi_slug(slug);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+async fn download_svg_limited(client: &reqwest::Client, url: &reqwest::Url) -> Result<String, String> {
+    let resp = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("Network fetch failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} for {}", resp.status(), url));
+    }
+    if let Some(len) = resp.content_length()
+        && len > 65_536
+    {
+        return Err("Icon SVG exceeds 64 KB size limit".to_string());
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading icon body: {e}"))?;
+    if bytes.len() > 65_536 {
+        return Err("Icon SVG exceeds 64 KB size limit".to_string());
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "Downloaded SVG is not valid UTF-8".to_string())
+}
+
+#[tauri::command]
+pub async fn list_cached_material_icons(state: State<'_, AppState>) -> Result<Vec<CachedWebIconDto>, String> {
+    let mut items: Vec<CachedWebIconDto> = load_custom_icons_map(&state.data_dir)
+        .into_values()
+        .collect();
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn fetch_material_icon_from_web(
+    query_or_url: String,
+    state: State<'_, AppState>,
+) -> Result<CachedWebIconDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let trimmed = query_or_url.trim();
+    if trimmed.is_empty() {
+        return Err("Enter an icon slug (e.g. dna) or https:// .svg URL".to_string());
+    }
+
+    let mut cache = load_custom_icons_map(&state.data_dir);
+    let mdi_page_slug = extract_mdi_slug_from_page_url(trimmed);
+    let is_direct_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+
+    let (slug, candidate_urls) = if let Some(page_slug) = mdi_page_slug {
+        let urls = vec![
+            format!("https://raw.githubusercontent.com/Templarian/MaterialDesign-SVG/master/svg/{page_slug}.svg"),
+            format!("https://cdn.jsdelivr.net/npm/@mdi/svg/svg/{page_slug}.svg"),
+        ];
+        (page_slug, urls)
+    } else if is_direct_url {
+        let parsed = validate_public_https_svg_url(trimmed).await?;
+        let fname = parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .unwrap_or("custom-icon");
+        let slug = normalize_mdi_slug(fname);
+        let final_slug = if slug.is_empty() { "web-icon".to_string() } else { slug };
+        (final_slug, vec![parsed.to_string()])
+    } else {
+        let slug = normalize_mdi_slug(trimmed);
+        if slug.is_empty() || slug.len() > 64 {
+            return Err("Invalid Material icon name".to_string());
+        }
+        let urls = vec![
+            format!("https://raw.githubusercontent.com/Templarian/MaterialDesign-SVG/master/svg/{slug}.svg"),
+            format!("https://cdn.jsdelivr.net/npm/@mdi/svg/svg/{slug}.svg"),
+        ];
+        (slug, urls)
+    };
+
+    if let Some(existing) = cache.get(&slug) {
+        return Ok(existing.clone());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Kronis-Exocortex/0.1")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut last_err = "Failed fetching icon".to_string();
+    for cand in candidate_urls {
+        let parsed = match validate_public_https_svg_url(&cand).await {
+            Ok(u) => u,
+            Err(err) => {
+                last_err = err;
+                continue;
+            }
+        };
+        match download_svg_limited(&client, &parsed).await {
+            Ok(svg_text) => match extract_svg_paths_from_xml(&svg_text) {
+                Ok(clean_path) => {
+                    let entry = CachedWebIconDto {
+                        id: slug.clone(),
+                        label: human_activity_label(&slug),
+                        path: clean_path,
+                        source_url: parsed.to_string(),
+                        downloaded_at_ms: now_ms(),
+                    };
+                    cache.insert(slug.clone(), entry.clone());
+                    save_custom_icons_map(&state.data_dir, &cache)?;
+                    return Ok(entry);
+                }
+                Err(err) => last_err = err,
+            },
+            Err(err) => last_err = err,
+        }
+    }
+
+    Err(format!("Could not fetch '{slug}': {last_err}"))
 }
 
 #[tauri::command]
 pub async fn add_activity_type(
     name: String,
     color_hex: String,
+    icon: Option<String>,
+    icon_path: Option<String>,
     context_group: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -612,11 +947,30 @@ pub async fn add_activity_type(
         return Err("Activity type name cannot be empty".to_string());
     }
     let clean_color = color_hex.trim().to_string();
+    let clean_icon = sanitize_material_icon(icon, &clean_name);
+    let mut cache = load_custom_icons_map(&state.data_dir);
+    let clean_icon_path = match icon_path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        Some(raw_p) => {
+            let clean_p = sanitize_svg_path_data(&raw_p)?;
+            cache.entry(clean_icon.clone()).or_insert_with(|| CachedWebIconDto {
+                id: clean_icon.clone(),
+                label: human_activity_label(&clean_icon),
+                path: clean_p.clone(),
+                source_url: "offline-assigned".to_string(),
+                downloaded_at_ms: now_ms(),
+            });
+            let _ = save_custom_icons_map(&state.data_dir, &cache);
+            Some(clean_p)
+        }
+        None => cache.get(&clean_icon).map(|c| c.path.clone()),
+    };
     let (owner, space) = identity_snapshot(&state).await;
     let ts = now_ms();
     let payload = ActivityTypePayload {
         name: clean_name.clone(),
         color_hex: clean_color.clone(),
+        icon: Some(clean_icon),
+        icon_path: clean_icon_path,
         parent: None,
         context_group: context_group.and_then(|g| {
             let trimmed = g.trim().to_string();
@@ -641,15 +995,137 @@ pub async fn add_activity_type(
         let db = state.db.lock().await;
         db.upsert_node(&node).map_err(|e| e.to_string())?;
     }
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
+    }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(ActivityTypeDto {
         id: node.id,
         label: human_activity_label(&payload.name),
         name: payload.name,
         color_hex: payload.color_hex,
+        icon: payload.icon,
+        icon_path: payload.icon_path,
         parent: payload.parent,
         context_group: payload.context_group,
     })
+}
+
+#[tauri::command]
+pub async fn update_activity_type(
+    name: String,
+    color_hex: Option<String>,
+    icon: Option<String>,
+    icon_path: Option<String>,
+    context_group: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActivityTypeDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let clean_name = name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("Activity type name cannot be empty".to_string());
+    }
+    let (owner, space) = identity_snapshot(&state).await;
+    let ts = now_ms();
+    let mut cache = load_custom_icons_map(&state.data_dir);
+
+    let updated_dto = {
+        let db = state.db.lock().await;
+        let nodes = db
+            .list_nodes_by_kind("ActivityType", &space)
+            .map_err(|e| e.to_string())?;
+        let existing = nodes
+            .into_iter()
+            .filter_map(|n| {
+                serde_json::from_value::<ActivityTypePayload>(n.payload.clone())
+                    .ok()
+                    .filter(|p| p.name == clean_name)
+                    .map(|p| (n, p))
+            })
+            .max_by_key(|(n, _)| n.updated_at);
+
+        let (node_id, created_at, mut payload) = match existing {
+            Some((n, p)) => (n.id, n.created_at, p),
+            None => (
+                new_uuid_v7(),
+                ts,
+                ActivityTypePayload {
+                    name: clean_name.clone(),
+                    color_hex: "#6c63ff".to_string(),
+                    icon: None,
+                    icon_path: None,
+                    parent: None,
+                    context_group: None,
+                },
+            ),
+        };
+
+        if let Some(c) = color_hex.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            payload.color_hex = c;
+        }
+        if let Some(ref raw_icon) = icon {
+            let clean_icon = sanitize_material_icon(Some(raw_icon.clone()), &clean_name);
+            payload.icon = Some(clean_icon.clone());
+            if let Some(raw_p) = icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let clean_p = sanitize_svg_path_data(raw_p)?;
+                cache.entry(clean_icon.clone()).or_insert_with(|| CachedWebIconDto {
+                    id: clean_icon.clone(),
+                    label: human_activity_label(&clean_icon),
+                    path: clean_p.clone(),
+                    source_url: "offline-assigned".to_string(),
+                    downloaded_at_ms: ts,
+                });
+                let _ = save_custom_icons_map(&state.data_dir, &cache);
+                payload.icon_path = Some(clean_p);
+            } else {
+                payload.icon_path = cache.get(&clean_icon).map(|c| c.path.clone());
+            }
+        } else {
+            if payload.icon.is_none() {
+                payload.icon = Some(kronis_core::ontology::default_icon_for_activity(&clean_name).to_string());
+            }
+            if let Some(raw_p) = icon_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                payload.icon_path = Some(sanitize_svg_path_data(raw_p)?);
+            }
+        }
+        if let Some(g) = context_group {
+            let trimmed = g.trim().to_string();
+            payload.context_group = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+
+        let node = Node {
+            id: node_id.clone(),
+            kind: "ActivityType".to_string(),
+            space: space.clone(),
+            owner: owner.clone(),
+            created_at,
+            updated_at: ts,
+            deleted: false,
+            payload: serde_json::to_value(&payload).map_err(|e| e.to_string())?,
+        };
+        db.upsert_node(&node).map_err(|e| e.to_string())?;
+        ActivityTypeDto {
+            id: node_id,
+            label: human_activity_label(&payload.name),
+            name: payload.name,
+            color_hex: payload.color_hex,
+            icon: payload.icon,
+            icon_path: payload.icon_path,
+            parent: payload.parent,
+            context_group: payload.context_group,
+        }
+    };
+
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
+    }
+    let _ = app.emit("kronis-updated", now_ms());
+    Ok(updated_dto)
 }
 
 fn insert_labeled_edge(
@@ -1179,6 +1655,7 @@ pub async fn save_settings(
             .filter(|s| !s.is_empty())
             .or(prev_settings.oauth_client_secret),
         oauth_client_secret_configured: false,
+        ai_tier_override: settings.ai_tier_override.or(prev_settings.ai_tier_override),
     };
     save_settings_file(&state.data_dir, &clean)?;
 
@@ -1291,4 +1768,29 @@ pub async fn get_health_telemetry_series(
     })
     .await
     .map_err(|e| format!("telemetry analytics task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_and_sanitizes_svg_paths_offline() {
+        let svg = r#"<svg viewBox="0 0 24 24"><path d="M12,2L2,22H22Z"/></svg>"#;
+        let path = extract_svg_paths_from_xml(svg).unwrap();
+        assert_eq!(path, "M12,2L2,22H22Z");
+        assert!(sanitize_svg_path_data("M0,0 onclick=alert(1)").is_err());
+        assert_eq!(
+            extract_mdi_slug_from_page_url("https://pictogrammers.com/library/mdi/icon/dna/"),
+            Some("dna".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_private_and_non_https_icon_urls() {
+        assert!(validate_public_https_svg_url("http://example.com/a.svg").await.is_err());
+        assert!(validate_public_https_svg_url("https://127.0.0.1/a.svg").await.is_err());
+        assert!(validate_public_https_svg_url("https://192.168.1.5/a.svg").await.is_err());
+        assert!(validate_public_https_svg_url("https://localhost/a.svg").await.is_err());
+    }
 }

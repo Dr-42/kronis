@@ -140,6 +140,10 @@ pub struct HubWatchQuickPick {
     pub label: String,
     pub color_hex: String,
     #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
     pub count: usize,
 }
 
@@ -167,6 +171,10 @@ pub struct HubGpsHint {
     pub active_title: Option<String>,
     #[serde(default)]
     pub active_color: Option<String>,
+    #[serde(default)]
+    pub active_icon: Option<String>,
+    #[serde(default)]
+    pub active_icon_path: Option<String>,
     #[serde(default)]
     pub active_start_ms: Option<i64>,
     #[serde(default)]
@@ -490,6 +498,12 @@ pub async fn handle_connection(
             if let Some(color) = hint.active_color {
                 obj.insert("active_color".to_string(), Value::String(color));
             }
+            if let Some(icon) = hint.active_icon {
+                obj.insert("active_icon".to_string(), Value::String(icon));
+            }
+            if let Some(icon_path) = hint.active_icon_path {
+                obj.insert("active_icon_path".to_string(), Value::String(icon_path));
+            }
             if let Some(start_ms) = hint.active_start_ms {
                 obj.insert(
                     "active_start_ms".to_string(),
@@ -502,6 +516,12 @@ pub async fn handle_connection(
             );
             if let Some(kcal_num) = serde_json::Number::from_f64(hint.daily_kcal) {
                 obj.insert("daily_kcal".to_string(), Value::Number(kcal_num));
+            }
+            if let Some(hr) = hint.latest_hr_bpm
+                && hr > 0.0
+                && let Some(hr_num) = serde_json::Number::from_f64(hr)
+            {
+                obj.insert("latest_hr_bpm".to_string(), Value::Number(hr_num));
             }
             if let Some(sr) = serde_json::Number::from_f64(hint.sunrise_frac) {
                 obj.insert("sunrise_frac".to_string(), Value::Number(sr));

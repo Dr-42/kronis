@@ -4,6 +4,7 @@
       <div class="card-top">
         <span class="card-title">{{ block.payload.title || label }}</span>
         <span class="badge" :style="{ borderColor: colorHex, color: colorHex }">
+          <activity-icon :name="iconName" :iconPath="iconPathVal" :size="12" />
           {{ label }}
         </span>
       </div>
@@ -32,10 +33,13 @@
 
 <script lang="ts">
 import { defineComponent, PropType } from 'vue';
+import ActivityIcon from '../common/ActivityIcon.vue';
 import {
   ActivityTypeDto,
   TimeBlockRecord,
   activityColor,
+  activityIcon,
+  activityIconPath,
   activityLabel,
   formatClockHm,
   formatDayShort,
@@ -44,6 +48,7 @@ import {
 
 export default defineComponent({
   name: 'TimeCard',
+  components: { ActivityIcon },
   props: {
     block: {
       type: Object as PropType<TimeBlockRecord>,
@@ -68,6 +73,12 @@ export default defineComponent({
     },
     label(): string {
       return activityLabel(this.activityTypes, this.block.payload.activity_type);
+    },
+    iconName(): string {
+      return activityIcon(this.activityTypes, this.block.payload.activity_type);
+    },
+    iconPathVal(): string {
+      return activityIconPath(this.activityTypes, this.block.payload.activity_type) || '';
     },
     spansMidnight(): boolean {
       const endMs = this.block.payload.end_ms ?? this.nowMs;

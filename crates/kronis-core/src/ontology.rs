@@ -49,6 +49,43 @@ pub fn default_micro_label_sets() -> MicroLabelSet {
     }
 }
 
+pub fn default_icon_for_activity(name: &str) -> &'static str {
+    match name {
+        "clinical.rounds" => "stethoscope",
+        "clinical.opd" => "hospital-building",
+        "clinical.ot" => "heart-pulse",
+        "clinical.fnac" => "flask",
+        "clinical.microscopy" => "microscope",
+        "clinical.teaching" => "school",
+        "clinical.admin" => "clipboard-check-outline",
+        "clinical.documentation" => "file-document-outline",
+        "study.pathology" => "flask",
+        "study.exam" => "brain",
+        "study.anki" => "notebook",
+        "study.pdf" => "book-open-page-variant",
+        "study.video" => "video",
+        "study.recall" => "lightbulb-outline",
+        "reading.physical" => "book-open-variant",
+        "reading.digital" => "laptop",
+        "reading.fiction" => "book-open-variant",
+        "reading.reference" => "notebook",
+        "coding" => "code-tags",
+        "writing" => "file-document-outline",
+        "email" => "email-outline",
+        "meeting" => "account-group",
+        "admin.general" => "briefcase",
+        "admin.academic" => "school",
+        "break.meal" => "food-apple",
+        "break.rest" => "coffee",
+        "break.walk" => "walk",
+        "commute" => "car",
+        "workout" => "dumbbell",
+        "woodworking" => "hammer-wrench",
+        "sleep" => "sleep",
+        _ => "tag-outline",
+    }
+}
+
 pub fn day_one_activity_types() -> Vec<ActivityTypePayload> {
     let entries = [
         ("clinical.rounds", "Rounds", "#ef4444", Some("clinical"), Some("hospital")),
@@ -90,6 +127,8 @@ pub fn day_one_activity_types() -> Vec<ActivityTypePayload> {
         .map(|(id, _label, color, parent, ctx)| ActivityTypePayload {
             name: id.to_string(),
             color_hex: color.to_string(),
+            icon: Some(default_icon_for_activity(id).to_string()),
+            icon_path: None,
             parent: parent.map(str::to_string),
             context_group: ctx.map(str::to_string),
         })

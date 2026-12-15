@@ -5,11 +5,21 @@
       <form @submit.prevent="submit">
         <div class="form-group">
           <label for="nb-type">Activity Type</label>
-          <custom-dropdown
-            id="nb-type"
-            v-model="activityType"
-            :options="activityOptions"
-          />
+          <div style="display: flex; align-items: center; gap: 0.5rem">
+            <span
+              class="badge"
+              style="padding: 0.45rem; display: inline-flex; align-items: center"
+              :style="{ borderColor: selectedColor, color: selectedColor }"
+            >
+              <activity-icon :name="selectedIcon" :iconPath="selectedIconPath" :size="16" />
+            </span>
+            <custom-dropdown
+              id="nb-type"
+              style="flex: 1"
+              v-model="activityType"
+              :options="activityOptions"
+            />
+          </div>
         </div>
 
         <div class="form-group">
@@ -36,11 +46,12 @@
 <script lang="ts">
 import { defineComponent, PropType } from 'vue';
 import CustomDropdown, { DropdownOption } from '../inputs/CustomDropdown.vue';
-import { ActivityTypeDto } from '../../types';
+import ActivityIcon from '../common/ActivityIcon.vue';
+import { ActivityTypeDto, activityColor, activityIcon, activityIconPath } from '../../types';
 
 export default defineComponent({
   name: 'NextBlockModal',
-  components: { CustomDropdown },
+  components: { CustomDropdown, ActivityIcon },
   props: {
     activityTypes: {
       type: Array as PropType<ActivityTypeDto[]>,
@@ -61,6 +72,15 @@ export default defineComponent({
     };
   },
   computed: {
+    selectedColor(): string {
+      return activityColor(this.activityTypes, this.activityType);
+    },
+    selectedIcon(): string {
+      return activityIcon(this.activityTypes, this.activityType);
+    },
+    selectedIconPath(): string {
+      return activityIconPath(this.activityTypes, this.activityType) || '';
+    },
     activityOptions(): DropdownOption[] {
       return this.activityTypes.map((t) => ({
         value: t.name,

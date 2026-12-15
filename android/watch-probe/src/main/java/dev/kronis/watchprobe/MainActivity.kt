@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -30,7 +31,7 @@ class MainActivity : Activity() {
     private lateinit var brandView: TextView
     private lateinit var statusView: TextView
     private lateinit var heroCard: LinearLayout
-    private lateinit var activeDot: View
+    private lateinit var activeIconView: ImageView
     private lateinit var activeTitleView: TextView
     private lateinit var metaBadgeView: TextView
     private lateinit var menuHeaderView: TextView
@@ -55,6 +56,7 @@ class MainActivity : Activity() {
         themeId = "void",
         activeTitle = "Kronis Ready",
         activeColorHex = "#6c63ff",
+        activeIcon = "tag-outline",
         quickPicks = emptyList()
     )
 
@@ -121,8 +123,9 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        activeDot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(9f), dp(9f)).apply {
+        activeIconView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f)).apply {
                 setMargins(0, 0, dp(7f), 0)
             }
         }
@@ -134,7 +137,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        activeRow.addView(activeDot)
+        activeRow.addView(activeIconView)
         activeRow.addView(activeTitleView)
         heroCard.addView(activeRow)
 
@@ -355,11 +358,14 @@ class MainActivity : Activity() {
             radiusPx = dp(10f).toFloat()
         )
         val dotColor = WatchMenuCache.safeColor(uiSnapshot.activeColorHex, pal.accent)
-        activeDot.background = WatchMenuCache.roundedCard(
-            fillColor = dotColor,
-            strokeColor = pal.border2,
-            strokeWidthPx = 0,
-            radiusPx = dp(3f).toFloat()
+        activeIconView.setImageBitmap(
+            WatchMaterialIcons.renderBitmap(
+                icon = uiSnapshot.activeIcon,
+                fallbackNameOrTitle = uiSnapshot.activeTitle,
+                sizePx = dp(18f),
+                color = dotColor,
+                overridePath = uiSnapshot.activeIconPath
+            )
         )
         activeTitleView.text = uiSnapshot.activeTitle
         activeTitleView.setTextColor(pal.text)
@@ -493,9 +499,18 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val dot = View(this).apply {
-            background = WatchMenuCache.roundedCard(dotColor, dotColor, 0, dp(4f).toFloat())
-            layoutParams = LinearLayout.LayoutParams(dp(11f), dp(11f)).apply {
+        val iconView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(
+                WatchMaterialIcons.renderBitmap(
+                    icon = current.icon,
+                    fallbackNameOrTitle = current.name,
+                    sizePx = dp(20f),
+                    color = dotColor,
+                    overridePath = current.iconPath
+                )
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply {
                 setMargins(0, 0, dp(7f), 0)
             }
         }
@@ -508,7 +523,7 @@ class MainActivity : Activity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        dotRow.addView(dot)
+        dotRow.addView(iconView)
         dotRow.addView(title)
         focusCard.addView(dotRow)
 
@@ -630,13 +645,23 @@ class MainActivity : Activity() {
                 sendQuickSwitch(item.name, item.label, false)
             }
 
-            val dot = View(this@MainActivity).apply {
-                background = WatchMenuCache.roundedCard(dotColor, dotColor, 0, dp(2.5f).toFloat())
-                layoutParams = LinearLayout.LayoutParams(dp(8f), dp(8f)).apply {
+            val iconSz = dp(if (compact) 14f else 17f)
+            val iconView = ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(
+                    WatchMaterialIcons.renderBitmap(
+                        icon = item.icon,
+                        fallbackNameOrTitle = item.name,
+                        sizePx = iconSz,
+                        color = dotColor,
+                        overridePath = item.iconPath
+                    )
+                )
+                layoutParams = LinearLayout.LayoutParams(iconSz, iconSz).apply {
                     setMargins(0, 0, dp(6f), 0)
                 }
             }
-            addView(dot)
+            addView(iconView)
 
             val label = TextView(this@MainActivity).apply {
                 text = item.label

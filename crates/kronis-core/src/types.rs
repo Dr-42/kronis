@@ -101,6 +101,10 @@ pub struct ActivityTypePayload {
     pub name: String,
     pub color_hex: String,
     #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
     pub context_group: Option<String>,
@@ -155,6 +159,14 @@ pub struct DevicePresencePayload {
     pub sync_addr: Option<String>,
     #[serde(default)]
     pub location_zone: Option<String>,
+    #[serde(default)]
+    pub ai_tier: Option<u16>,
+    #[serde(default)]
+    pub ai_role: Option<String>,
+    #[serde(default)]
+    pub ai_heartbeat_ms: Option<i64>,
+    #[serde(default)]
+    pub telemetry_context: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

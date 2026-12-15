@@ -14,6 +14,7 @@
         :style="{ borderColor: activeColor, color: activeColor }"
       >
         <span class="chip-dot" :style="{ background: activeColor }"></span>
+        <activity-icon :name="activeIcon" :iconPath="activeIconPath" :size="13" />
         {{ activeTypeLabel }}
       </span>
     </div>
@@ -37,10 +38,13 @@
 
 <script lang="ts">
 import { defineComponent, PropType } from 'vue';
+import ActivityIcon from '../common/ActivityIcon.vue';
 import {
   ActivityTypeDto,
   TimeBlockRecord,
   activityColor,
+  activityIcon,
+  activityIconPath,
   activityLabel,
   formatClockHm,
   formatDayShort,
@@ -49,6 +53,7 @@ import {
 
 export default defineComponent({
   name: 'Status',
+  components: { ActivityIcon },
   props: {
     displayName: {
       type: String,
@@ -81,6 +86,18 @@ export default defineComponent({
         return 'idle';
       }
       return activityLabel(this.activityTypes, this.activeBlock.payload.activity_type);
+    },
+    activeIcon(): string {
+      if (!this.activeBlock) {
+        return 'tag-outline';
+      }
+      return activityIcon(this.activityTypes, this.activeBlock.payload.activity_type);
+    },
+    activeIconPath(): string {
+      if (!this.activeBlock) {
+        return '';
+      }
+      return activityIconPath(this.activityTypes, this.activeBlock.payload.activity_type) || '';
     },
     activeTitle(): string {
       if (!this.activeBlock) {

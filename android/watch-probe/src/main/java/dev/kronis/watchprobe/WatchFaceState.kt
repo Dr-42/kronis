@@ -32,7 +32,10 @@ data class WatchFaceSnapshot(
     val sunriseFrac: Float,
     val sunsetFrac: Float,
     val arcSpans: List<WatchArcSpan>,
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    val themeId: String = "void",
+    val activeIcon: String = "tag-outline",
+    val activeIconPath: String = ""
 )
 
 object WatchFaceState {
@@ -67,7 +70,10 @@ object WatchFaceState {
                 sunriseFrac = 6.25f / 24f,
                 sunsetFrac = 17.75f / 24f,
                 arcSpans = emptyList(),
-                updatedAtMs = 0L
+                updatedAtMs = 0L,
+                themeId = WatchMenuCache.read(context).themeId,
+                activeIcon = WatchMenuCache.read(context).activeIcon,
+                activeIconPath = WatchMenuCache.read(context).activeIconPath
             )
         }
         return try {
@@ -89,8 +95,10 @@ object WatchFaceState {
                 }
             }
             val savedBat = obj.optInt("battery_pct", -1)
+            val title = obj.optString("active_title", "Kronis Ready")
+            val cachedUi = WatchMenuCache.read(context)
             WatchFaceSnapshot(
-                activeTitle = obj.optString("active_title", "Kronis Ready"),
+                activeTitle = title,
                 activeColorHex = obj.optString("active_color", "#6C63FF"),
                 activeStartMs = obj.optLong("active_start_ms", 0L),
                 dailySteps = obj.optLong("daily_steps", 0L),
@@ -104,9 +112,16 @@ object WatchFaceState {
                 sunriseFrac = obj.optDouble("sunrise_frac", 6.25 / 24.0).toFloat(),
                 sunsetFrac = obj.optDouble("sunset_frac", 17.75 / 24.0).toFloat(),
                 arcSpans = spans,
-                updatedAtMs = obj.optLong("updated_at_ms", 0L)
+                updatedAtMs = obj.optLong("updated_at_ms", 0L),
+                themeId = obj.optString("theme_id", "").ifEmpty { cachedUi.themeId },
+                activeIcon = WatchMaterialIcons.resolveName(
+                    obj.optString("active_icon", "").ifEmpty { cachedUi.activeIcon },
+                    title
+                ),
+                activeIconPath = obj.optString("active_icon_path", "").ifEmpty { cachedUi.activeIconPath }
             )
         } catch (_: Exception) {
+            val cachedUi = WatchMenuCache.read(context)
             WatchFaceSnapshot(
                 activeTitle = "Kronis",
                 activeColorHex = "#6C63FF",
@@ -122,7 +137,10 @@ object WatchFaceState {
                 sunriseFrac = 6.25f / 24f,
                 sunsetFrac = 17.75f / 24f,
                 arcSpans = emptyList(),
-                updatedAtMs = 0L
+                updatedAtMs = 0L,
+                themeId = cachedUi.themeId,
+                activeIcon = cachedUi.activeIcon,
+                activeIconPath = cachedUi.activeIconPath
             )
         }
     }
@@ -135,11 +153,13 @@ object WatchFaceState {
         val appCtx = context.applicationContext
         val current = load(appCtx)
         val now = System.currentTimeMillis()
+        val cachedUi = WatchMenuCache.read(appCtx)
         val isStale = current.updatedAtMs == 0L ||
-            (now - current.updatedAtMs) > 180_000L ||
-            current.arcSpans.isEmpty()
+            (now - current.updatedAtMs) > 45_000L ||
+            current.arcSpans.isEmpty() ||
+            current.themeId != cachedUi.themeId
 
-        if (!isStale || (now - lastHubPullAttemptMs) < 60_000L) {
+        if (!isStale || (now - lastHubPullAttemptMs) < 15_000L) {
             onReady(current)
             return
         }
@@ -205,7 +225,11 @@ object WatchFaceState {
             val hubSteps = hubReply?.optLong("daily_steps", -1L) ?: -1L
             val nextSteps = if (hubSteps >= 0L) hubSteps else (current.dailySteps + localStepsDelta)
             val hubKcal = hubReply?.optDouble("daily_kcal", -1.0) ?: -1.0
-            val nextKcal = if (hubKcal >= 0.0) hubKcal else current.dailyKcal
+            val nextKcal = if (hubKcal >= 0.0) {
+                hubKcal
+            } else {
+                current.dailyKcal + (localStepsDelta.coerceAtLeast(0L) * 0.04)
+            }
             val hubHr = hubReply?.optDouble("latest_hr_bpm", 0.0) ?: 0.0
             val nextHr = when {
                 hrBpm != null && hrBpm > 0.0 -> hrBpm
@@ -247,6 +271,24 @@ object WatchFaceState {
                 }
                 put("arc_spans", kept)
             }
+            val themeFromHub = hubReply?.optString("active_theme", "")?.trim()?.lowercase().orEmpty()
+            val nextThemeId = themeFromHub.ifEmpty {
+                WatchMenuCache.read(context).themeId.ifEmpty { current.themeId }
+            }
+            val iconFromHub = hubReply?.optString("active_icon", "")?.trim()?.lowercase().orEmpty()
+            val iconPathFromHub = hubReply?.optString("active_icon_path", "")?.trim().orEmpty()
+            val nextIcon = WatchMaterialIcons.resolveName(
+                iconFromHub.ifEmpty { WatchMenuCache.read(context).activeIcon.ifEmpty { current.activeIcon } },
+                activeTitle
+            )
+            val nextIconPath = when {
+                iconPathFromHub.isNotEmpty() -> iconPathFromHub
+                iconFromHub.isNotEmpty() -> ""
+                else -> WatchMenuCache.read(context).activeIconPath.ifEmpty { current.activeIconPath }
+            }
+            put("theme_id", nextThemeId)
+            put("active_icon", nextIcon)
+            put("active_icon_path", nextIconPath)
             put("updated_at_ms", System.currentTimeMillis())
         }
 
@@ -258,12 +300,30 @@ object WatchFaceState {
         if (!broadcastComplications) return
 
         val nowPush = System.currentTimeMillis()
+        val activeStartVal = nextJson.optLong("active_start_ms", 0L)
+        val durationBucket = if (activeStartVal > 0L) (nowPush - activeStartVal) / 300_000L else 0L
         val pushKey = buildString {
+            append(nextJson.optString("theme_id"))
+            append('|')
+            append(nextJson.optString("active_icon"))
+            append('|')
+            append(nextJson.optString("active_icon_path").hashCode())
+            append('|')
+            append(nextJson.optString("active_color"))
+            append('|')
             append(nextJson.optString("active_title"))
+            append('|')
+            append(durationBucket)
+            append('|')
+            append(nextJson.optString("gps_mode"))
+            append('|')
+            append(nextJson.optString("static_zone"))
             append('|')
             append(nextJson.optString("pending_alert_title"))
             append('|')
-            append(nextJson.optLong("daily_steps") / 50L)
+            append(nextJson.optLong("daily_steps") / 15L)
+            append('|')
+            append(nextJson.optDouble("daily_kcal", 0.0).toInt())
             append('|')
             append(nextJson.optDouble("hr_bpm").toInt())
             append('|')
@@ -275,8 +335,33 @@ object WatchFaceState {
         lastPushedStateKey = pushKey
         lastComplicationPushMs = nowPush
 
-        context.sendBroadcast(
-            Intent(ACTION_WATCHFACE_UPDATE).setPackage(context.packageName)
+        requestAllComplicationUpdates(context)
+    }
+
+    /**
+     * Immediately mirrors fresh UI fields (theme_id, active block title/color/icon, arc_summary)
+     * from any hub reply received by MainActivity or CollectorService into WatchFaceState so
+     * watchface complications stay synchronized with the watch app without waiting for a log flush.
+     */
+    fun syncUiFieldsFromHub(context: Context, hubReply: JSONObject?) {
+        if (hubReply == null) return
+        val current = load(context)
+        updateFromCollector(
+            context = context,
+            hrBpm = null,
+            batteryPct = null,
+            localStepsDelta = 0L,
+            gpsMode = current.gpsMode,
+            syncOk = true,
+            hubReply = hubReply,
+            broadcastComplications = true
+        )
+    }
+
+    fun requestAllComplicationUpdates(context: Context) {
+        val appCtx = context.applicationContext
+        appCtx.sendBroadcast(
+            Intent(ACTION_WATCHFACE_UPDATE).setPackage(appCtx.packageName)
         )
         for (cls in listOf(
             KronisActiveBlockComplicationService::class.java,
@@ -286,8 +371,8 @@ object WatchFaceState {
         )) {
             try {
                 ComplicationDataSourceUpdateRequester.create(
-                    context,
-                    ComponentName(context, cls)
+                    appCtx,
+                    ComponentName(appCtx, cls)
                 ).requestUpdateAll()
             } catch (_: Exception) {
             }
