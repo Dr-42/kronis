@@ -14,7 +14,7 @@
       </div>
 
       <h2 class="serif-title lock-title">Kronis Locked</h2>
-      <p class="lock-sub">{{ displayName || 'Dr-42' }} · This device</p>
+      <p class="lock-sub">{{ displayName || 'Local User' }} · This device</p>
 
       <div v-if="lockState.mode === 'password'" class="lock-body">
         <form @submit.prevent="submitPassword" class="lock-form">
@@ -91,7 +91,7 @@ export default defineComponent({
     },
     displayName: {
       type: String,
-      default: 'Dr-42',
+      default: 'Local User',
     },
     avatarUrl: {
       type: String as PropType<string | null>,

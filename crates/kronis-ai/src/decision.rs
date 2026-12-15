@@ -455,6 +455,7 @@ pub fn resolve_laya_model_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
 
     candidates.into_iter().find(|p| {
         p.join("laya.onnx").is_file()
+            && p.join("laya.onnx.data").is_file()
             && p.join("laya_config.json").is_file()
             && p.join("tokenizer/tokenizer.json").is_file()
     })

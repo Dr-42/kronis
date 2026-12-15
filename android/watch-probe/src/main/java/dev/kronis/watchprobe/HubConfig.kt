@@ -16,13 +16,13 @@ data class HubConfig(
         private const val KEY_OWNER = "owner_id"
         private const val KEY_DEVICE = "device_id"
 
-        const val DEFAULT_HOST = "192.168.1.242"
+        const val DEFAULT_HOST = ""
         const val DEFAULT_PORT = 11210
-        const val DEFAULT_OWNER = "dr42"
+        const val DEFAULT_OWNER = "local"
         const val SCHEMA_VERSION = 2
 
         fun defaultDeviceId(): String {
-            val model = Build.MODEL?.trim()?.ifEmpty { "OPWWE234" } ?: "OPWWE234"
+            val model = Build.MODEL?.trim()?.ifEmpty { "WearWatch" } ?: "WearWatch"
             return "watch-$model"
         }
 

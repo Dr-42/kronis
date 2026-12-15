@@ -607,6 +607,21 @@ impl KronisDb {
         Ok(true)
     }
 
+    /// Detects an existing non-deleted TimeBlock owner for upgrades from pre-settings.json installs.
+    pub fn find_latest_timeblock_owner(&self) -> Result<Option<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT owner FROM nodes
+             WHERE kind = 'TimeBlock' AND deleted = 0 AND trim(owner) != ''
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(row.get(0)?));
+        }
+        Ok(None)
+    }
+
     /// Reassigns all non-deleted TimeBlock, MicroLabel, ActivityInference, and WorkoutSession
     /// entries from `old_name` (case-insensitive) to `new_name`, then coalesces adjacent
     /// identical blocks cleanly for CRDT replication.

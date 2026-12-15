@@ -1,7 +1,10 @@
+mod ai_manager;
 mod auth;
 mod commands;
+mod context_probe;
 mod health_analytics;
 mod live;
+mod pairing;
 mod security;
 mod sun;
 pub mod theme;
@@ -50,7 +53,7 @@ pub fn init_shared_core(data_dir: PathBuf) -> Result<SharedCore, String> {
         return Ok(existing.clone());
     }
 
-    let settings = load_settings_file(&data_dir);
+    let mut settings = load_settings_file(&data_dir);
     let mesh_cfg = load_mesh_config_file(&data_dir);
     let signing_key = Arc::new(
         load_or_generate_signing_key(&data_dir.join("node.key"))
@@ -60,12 +63,18 @@ pub fn init_shared_core(data_dir: PathBuf) -> Result<SharedCore, String> {
 
     let db_path = data_dir.join("kronis.db");
     let db = KronisDb::open(&db_path).map_err(|e| e.to_string())?;
-    db.seed_day_one("dr42", "private")
-        .map_err(|e| e.to_string())?;
-    if settings.owner != "dr42" || settings.space != "private" {
-        db.seed_day_one(&settings.owner, &settings.space)
-            .map_err(|e| e.to_string())?;
+    if !settings.onboarding_completed
+        && let Ok(Some(legacy_owner)) = db.find_latest_timeblock_owner()
+    {
+        if !data_dir.join("settings.json").exists() || settings.owner == "local" {
+            settings.owner = legacy_owner;
+        }
+        settings.onboarding_completed = true;
+        let _ = crate::theme::save_settings_file(&data_dir, &settings);
     }
+    let active_pack = kronis_core::ontology::load_ontology_pack_from_dir(&data_dir);
+    db.seed_day_one_from_pack(&settings.owner, &settings.space, &active_pack)
+        .map_err(|e| e.to_string())?;
     let _ = db.merge_adjacent_same_type_blocks(&settings.space, 60_000);
 
     let db_arc = Arc::new(Mutex::new(db));
@@ -281,6 +290,8 @@ pub fn run() {
             commands::get_mesh_info,
             commands::save_mesh_config,
             commands::sync_with_peer,
+            commands::create_pairing_invite,
+            commands::accept_pairing_invite,
             commands::get_settings,
             commands::save_settings,
             auth::get_auth_state,
@@ -297,6 +308,11 @@ pub fn run() {
             security::lock_app_now,
             commands::get_fitness_snapshot,
             commands::get_health_telemetry_series,
+            commands::get_ai_runtime_status,
+            commands::download_laya_model,
+            commands::list_ontology_packs,
+            commands::apply_ontology_pack,
+            commands::complete_onboarding,
             commands::pin_static_zone_now,
             sun::get_sun_hours,
             theme::get_theme,

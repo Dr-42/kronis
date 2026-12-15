@@ -59,7 +59,7 @@ export default defineComponent({
     },
     owner: {
       type: String,
-      default: 'dr42',
+      default: 'local',
     },
     space: {
       type: String,
@@ -67,7 +67,7 @@ export default defineComponent({
     },
     displayName: {
       type: String,
-      default: 'Dr-42',
+      default: 'Local User',
     },
   },
   emits: ['closeAside'],

@@ -2,6 +2,9 @@
   <div class="time-cards-wrap">
     <div v-if="orderedBlocks.length === 0" class="empty-state card">
       <span>No contiguous TimeBlocks in this window yet.</span>
+      <button type="button" class="btn btn-primary btn-sm" @click="$emit('startFirst')">
+        + Start First Block
+      </button>
     </div>
 
     <div
@@ -60,7 +63,7 @@ export default defineComponent({
       default: null,
     },
   },
-  emits: ['splitBlock', 'adjustBlock'],
+  emits: ['splitBlock', 'adjustBlock', 'startFirst'],
   data() {
     return {
       showContextMenu: false,
@@ -129,6 +132,10 @@ export default defineComponent({
 }
 
 .empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
   text-align: center;
   padding: 2rem 1rem;
   color: var(--text-3);

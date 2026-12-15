@@ -135,7 +135,7 @@ export default defineComponent({
     },
     displayName: {
       type: String,
-      default: 'Dr-42',
+      default: 'Local User',
     },
     email: {
       type: String as PropType<string | null>,

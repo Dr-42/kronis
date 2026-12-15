@@ -158,10 +158,10 @@ async fn apply_registry_identity(
             settings.display_name = name.to_string();
         }
     } else {
-        settings.owner = "dr42".to_string();
+        settings.owner = "local".to_string();
         settings.space = "private".to_string();
         if settings.display_name.trim().is_empty() {
-            settings.display_name = "Dr-42".to_string();
+            settings.display_name = "Local User".to_string();
         }
     }
 

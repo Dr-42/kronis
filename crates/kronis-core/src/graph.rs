@@ -1,7 +1,17 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackApplyReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed_unused: usize,
+    pub preserved_in_use: usize,
+}
 
 use crate::{
     error::{KronisError, Result},
@@ -85,6 +95,96 @@ impl KronisDb {
             }
         }
         Ok(())
+    }
+
+    /// Applies an `OntologyPack` to an existing or fresh space.
+    /// When `replace_unused` is true, existing `ActivityType` nodes not present in the pack
+    /// are tombstoned ONLY if they have zero referencing `TimeBlock` entries.
+    pub fn apply_ontology_pack(
+        &self,
+        owner: &str,
+        space: &str,
+        pack: &OntologyPack,
+        replace_unused: bool,
+    ) -> Result<PackApplyReport> {
+        let ts = now_ms();
+        for entry in pack_registry_entries(pack, owner, space, ts) {
+            self.upsert_registry_entry_if_absent(&entry)?;
+        }
+
+        let existing_types = self.list_nodes_by_kind("ActivityType", space)?;
+        let timeblocks = self.list_nodes_by_kind("TimeBlock", space)?;
+        let mut block_counts: HashMap<String, usize> = HashMap::new();
+        for tb in &timeblocks {
+            if let Some(act) = tb.payload.get("activity_type").and_then(|v| v.as_str()) {
+                *block_counts.entry(act.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        let pack_names: HashSet<String> = pack
+            .activity_types
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        let existing_by_name: HashMap<String, Node> = existing_types
+            .into_iter()
+            .filter_map(|n| {
+                let name = n
+                    .payload
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)?;
+                Some((name, n))
+            })
+            .collect();
+
+        let mut report = PackApplyReport::default();
+
+        if replace_unused {
+            for (name, node) in &existing_by_name {
+                if !pack_names.contains(name) {
+                    if block_counts.get(name).copied().unwrap_or(0) == 0 {
+                        if self.tombstone_node(&node.id, ts)? {
+                            report.removed_unused += 1;
+                        }
+                    } else {
+                        report.preserved_in_use += 1;
+                    }
+                }
+            }
+        }
+
+        for act in pack_activity_types(pack) {
+            if let Some(existing) = existing_by_name.get(&act.name) {
+                let updated = Node {
+                    id: existing.id.clone(),
+                    kind: "ActivityType".to_string(),
+                    space: space.to_string(),
+                    owner: existing.owner.clone(),
+                    created_at: existing.created_at,
+                    updated_at: ts,
+                    deleted: false,
+                    payload: serde_json::to_value(act)?,
+                };
+                self.upsert_node(&updated)?;
+                report.updated += 1;
+            } else {
+                let node = Node {
+                    id: format!("acttype:{space}:{}", act.name),
+                    kind: "ActivityType".to_string(),
+                    space: space.to_string(),
+                    owner: owner.to_string(),
+                    created_at: ts,
+                    updated_at: ts,
+                    deleted: false,
+                    payload: serde_json::to_value(act)?,
+                };
+                self.upsert_node(&node)?;
+                report.added += 1;
+            }
+        }
+
+        Ok(report)
     }
 
     pub fn upsert_node(&self, node: &Node) -> Result<()> {
@@ -583,6 +683,37 @@ mod tests {
             .list_registry_entries("private")
             .expect("med registry");
         assert!(med_reg.iter().any(|r| r.kind == "clinical.case"));
+
+        // Applying developer pack swaps unused starter types while keeping types used by TimeBlocks
+        let dev_pack = crate::ontology::load_wizard_packs()
+            .into_iter()
+            .find(|p| p.id == "developer")
+            .expect("developer pack");
+        let block_node = Node {
+            id: new_uuid_v7(),
+            kind: "TimeBlock".to_string(),
+            space: "private".to_string(),
+            owner: "user2".to_string(),
+            created_at: 2000,
+            updated_at: 2000,
+            deleted: false,
+            payload: json!({"activity_type": "clinical.rounds", "title": "Morning Rounds", "start_ms": 2000}),
+        };
+        med_db.upsert_node(&block_node).expect("insert timeblock");
+        let apply_rep = med_db
+            .apply_ontology_pack("user2", "private", &dev_pack, true)
+            .expect("apply developer pack");
+        assert!(apply_rep.removed_unused > 0);
+        assert_eq!(apply_rep.preserved_in_use, 1);
+        let after_types = med_db
+            .list_nodes_by_kind("ActivityType", "private")
+            .expect("list types");
+        assert!(after_types
+            .iter()
+            .any(|n| n.payload.get("name").and_then(|v| v.as_str()) == Some("debugging")));
+        assert!(after_types
+            .iter()
+            .any(|n| n.payload.get("name").and_then(|v| v.as_str()) == Some("clinical.rounds")));
 
         let id = new_uuid_v7();
         let node = Node {

@@ -7,13 +7,16 @@ use std::{
 use ed25519_dalek::SigningKey;
 use kronis_core::{
     importer::import_time_scheduler_dir,
-    ontology::{load_micro_label_sets_from_dir, MicroLabelSet},
+    ontology::{
+        load_micro_label_sets_from_dir, load_wizard_packs, save_ontology_pack_to_dir,
+        MicroLabelSet, OntologyPack,
+    },
     timeblocks::{AnalysisSummary, TimeBlockRecord},
     types::{
         new_uuid_v7, now_ms, ActivityTypePayload, Edge, InferenceBand, InferencePayload,
         MicroLabelPayload, Node, TimeBlockPayload, TypeRegistryEntry,
     },
-    FitnessSnapshotDto, KronisDb,
+    FitnessSnapshotDto, KronisDb, PackApplyReport,
 };
 use kronis_sync::{pubkey_hex, sync_bidirectional_shared};
 use kronis_telemetry_hub::clear_pending_alert;
@@ -23,16 +26,21 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
 use crate::{
+    ai_manager::{build_ai_runtime_status, download_laya_model_files, AiRuntimeStatusDto},
     auth::PendingOAuthSession,
     health_analytics::{
         build_health_telemetry_series_from_data, extract_crdt_health_inputs,
         upsert_local_health_rollups, HealthTelemetrySeriesDto,
     },
     live::{LiveRuntime, LiveTelemetryDto},
+    pairing::{
+        build_signed_invite, decode_and_verify_invite, pick_reachable_addr, AcceptPairingResultDto,
+        PairingInviteDto,
+    },
     theme::{
         default_system_one_url, load_mesh_config_file, load_settings_file, normalize_watch_menu_mode,
         resolve_effective_watch_menu_mode, save_mesh_config_file, save_settings_file,
-        write_synced_watch_menu_mode, AppSettingsDto, MeshConfigDto, StaticSafeZone,
+        write_synced_watch_menu_mode, AppSettingsDto, MeshConfigDto, MeshPeerDto, StaticSafeZone,
     },
 };
 
@@ -1698,6 +1706,165 @@ pub async fn sync_with_peer(
 }
 
 #[tauri::command]
+pub async fn create_pairing_invite(
+    ttl_minutes: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<PairingInviteDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let (owner, space) = identity_snapshot(&state).await;
+    let live = state.live.snapshot().await;
+    let mesh_cfg = load_mesh_config_file(&state.data_dir);
+    let hub_port = live
+        .hub_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .or_else(|| {
+            mesh_cfg
+                .hub_addr
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        })
+        .unwrap_or(11210);
+    let sync_port = live
+        .sync_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(11204);
+    let ttl_ms = (ttl_minutes.unwrap_or(15).clamp(1, 1440) as i64) * 60_000;
+
+    build_signed_invite(
+        &state.signing_key,
+        &state.node_id,
+        &live.device_name,
+        &live.device_kind,
+        &owner,
+        &space,
+        sync_port,
+        hub_port,
+        now_ms(),
+        ttl_ms,
+    )
+}
+
+#[tauri::command]
+pub async fn accept_pairing_invite(
+    invite_input: String,
+    custom_label: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AcceptPairingResultDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let now = now_ms();
+    let payload = decode_and_verify_invite(&invite_input, now)?;
+    let self_pk = pubkey_hex(&state.signing_key.verifying_key());
+    if payload.pubkey_hex.eq_ignore_ascii_case(&self_pk) {
+        return Err("Cannot pair this device with itself.".to_string());
+    }
+
+    let chosen_addr = pick_reachable_addr(&payload.addrs)
+        .await
+        .ok_or_else(|| "Pairing invite contains no usable addresses".to_string())?;
+    let chosen_hub_addr = if let Some(host) = chosen_addr.split(':').next() {
+        payload
+            .hub_addrs
+            .iter()
+            .find(|h| h.starts_with(&format!("{host}:")))
+            .cloned()
+            .or_else(|| payload.hub_addrs.first().cloned())
+    } else {
+        payload.hub_addrs.first().cloned()
+    };
+
+    let label = custom_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&payload.device_name)
+        .to_string();
+
+    let mut cfg = load_mesh_config_file(&state.data_dir);
+    let pk_lower = payload.pubkey_hex.trim().to_ascii_lowercase();
+    if !cfg
+        .trusted_pubkeys
+        .iter()
+        .any(|k| k.trim().eq_ignore_ascii_case(&pk_lower))
+    {
+        cfg.trusted_pubkeys.push(pk_lower.clone());
+    }
+    if let Some(existing) = cfg.peers.iter_mut().find(|p| {
+        p.pubkey_hex
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case(&pk_lower))
+            || p.addr == chosen_addr
+    }) {
+        existing.label = label.clone();
+        existing.addr = chosen_addr.clone();
+        existing.pubkey_hex = Some(pk_lower.clone());
+    } else {
+        cfg.peers.push(MeshPeerDto {
+            id: new_uuid_v7(),
+            label: label.clone(),
+            addr: chosen_addr.clone(),
+            added_at_ms: now,
+            pubkey_hex: Some(pk_lower.clone()),
+        });
+    }
+    save_mesh_config_file(&state.data_dir, &cfg)?;
+
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.refresh_space_authorization().await;
+        state.live.wake_notify.notify_one();
+    }
+
+    // Attempt immediate verified CRDT sync over the chosen peer address
+    let (_owner, space) = identity_snapshot(&state).await;
+    let mut synced = false;
+    let mut applied_changes = 0usize;
+    let mut sync_error = None;
+    match chosen_addr.parse::<std::net::SocketAddr>() {
+        Ok(sock_addr) => {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sync_bidirectional_shared(sock_addr, &space, 0, &state.signing_key, &state.db, None),
+            )
+            .await
+            {
+                Ok(Ok(res)) => {
+                    synced = true;
+                    applied_changes = res.applied_changes;
+                    if applied_changes > 0 {
+                        let db = state.db.lock().await;
+                        let _ = db.merge_adjacent_same_type_blocks(&space, 60_000);
+                    }
+                }
+                Ok(Err(e)) => {
+                    sync_error = Some(e.to_string());
+                }
+                Err(_) => {
+                    sync_error = Some("Paired cleanly, but peer sync timed out (is it online on this LAN?)".to_string());
+                }
+            }
+        }
+        Err(e) => {
+            sync_error = Some(format!("invalid peer address '{chosen_addr}': {e}"));
+        }
+    }
+
+    let _ = app.emit("kronis-updated", now_ms());
+    Ok(AcceptPairingResultDto {
+        paired_label: label,
+        paired_addr: chosen_addr,
+        hub_addr: chosen_hub_addr,
+        pubkey_hex: pk_lower,
+        synced,
+        applied_changes,
+        sync_error,
+    })
+}
+
+#[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
     crate::security::require_unlocked(&state).await?;
     let mut cfg = load_settings_file(&state.data_dir);
@@ -1716,7 +1883,7 @@ pub async fn save_settings(
     let prev_settings = load_settings_file(&state.data_dir);
     let clean = AppSettingsDto {
         owner: if settings.owner.trim().is_empty() {
-            "dr42".to_string()
+            "local".to_string()
         } else {
             settings.owner.trim().to_string()
         },
@@ -1726,7 +1893,7 @@ pub async fn save_settings(
             settings.space.trim().to_string()
         },
         display_name: if settings.display_name.trim().is_empty() {
-            "Dr-42".to_string()
+            "Local User".to_string()
         } else {
             settings.display_name.trim().to_string()
         },
@@ -1787,6 +1954,8 @@ pub async fn save_settings(
             .or(prev_settings.oauth_client_secret),
         oauth_client_secret_configured: false,
         ai_tier_override: settings.ai_tier_override.or(prev_settings.ai_tier_override),
+        onboarding_completed: settings.onboarding_completed || prev_settings.onboarding_completed,
+        selected_pack_id: settings.selected_pack_id.or(prev_settings.selected_pack_id),
     };
     save_settings_file(&state.data_dir, &clean)?;
 
@@ -1870,6 +2039,201 @@ pub async fn pin_static_zone_now(
         }
     }
     Err("No recent GPS fix available on this device yet (start an outdoor workout briefly first, or enter coordinates manually in Settings).".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyOntologyPackResultDto {
+    pub pack_id: String,
+    pub pack_name: String,
+    pub report: PackApplyReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteOnboardingInputDto {
+    pub display_name: Option<String>,
+    pub owner: Option<String>,
+    pub theme_id: Option<String>,
+    pub pack_id: Option<String>,
+    pub location_zone: Option<String>,
+    pub body_weight_kg: Option<f64>,
+    pub gps_tracking_enabled: Option<bool>,
+    pub ai_backend: Option<String>,
+    pub static_home_zone: Option<StaticSafeZone>,
+}
+
+#[tauri::command]
+pub async fn get_ai_runtime_status(state: State<'_, AppState>) -> Result<AiRuntimeStatusDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    Ok(build_ai_runtime_status(&state.data_dir))
+}
+
+#[tauri::command]
+pub async fn download_laya_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AiRuntimeStatusDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let status = download_laya_model_files(&state.data_dir, &app).await?;
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
+    }
+    let _ = app.emit("kronis-updated", now_ms());
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn list_ontology_packs(state: State<'_, AppState>) -> Result<Vec<OntologyPack>, String> {
+    crate::security::require_unlocked(&state).await?;
+    Ok(load_wizard_packs())
+}
+
+#[tauri::command]
+pub async fn apply_ontology_pack(
+    pack_id: String,
+    replace_unused: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ApplyOntologyPackResultDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let packs = load_wizard_packs();
+    let pack = packs
+        .into_iter()
+        .find(|p| p.id == pack_id.trim())
+        .ok_or_else(|| format!("Unknown ontology pack '{pack_id}'"))?;
+
+    let (owner, space) = identity_snapshot(&state).await;
+    let report = {
+        let db = state.db.lock().await;
+        db.apply_ontology_pack(&owner, &space, &pack, replace_unused.unwrap_or(true))
+            .map_err(|e| e.to_string())?
+    };
+
+    save_ontology_pack_to_dir(&state.data_dir, &pack)
+        .map_err(|e| format!("failed saving ontology_pack.json: {e}"))?;
+
+    let mut cfg = load_settings_file(&state.data_dir);
+    cfg.selected_pack_id = Some(pack.id.clone());
+    save_settings_file(&state.data_dir, &cfg)?;
+
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.wake_notify.notify_one();
+    }
+    let _ = app.emit("kronis-updated", now_ms());
+
+    Ok(ApplyOntologyPackResultDto {
+        pack_id: pack.id,
+        pack_name: pack.name,
+        report,
+    })
+}
+
+#[tauri::command]
+pub async fn complete_onboarding(
+    input: CompleteOnboardingInputDto,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettingsDto, String> {
+    crate::security::require_unlocked(&state).await?;
+    let mut cfg = load_settings_file(&state.data_dir);
+
+    if let Some(dn) = input.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.display_name = dn.to_string();
+    }
+    if let Some(ow) = input.owner.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.owner = ow.to_string();
+    }
+    if let Some(zone) = input
+        .location_zone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.location_zone = zone.to_string();
+    }
+    if let Some(kg) = input.body_weight_kg.filter(|v| v.is_finite() && *v >= 20.0 && *v <= 300.0) {
+        cfg.body_weight_kg = kg;
+    }
+    if let Some(gps) = input.gps_tracking_enabled {
+        cfg.gps_tracking_enabled = gps;
+    }
+    if let Some(backend) = input
+        .ai_backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.ai_backend = backend.to_string();
+    }
+    if let Some(home_zone) = input.static_home_zone
+        && home_zone.lat.is_finite()
+        && home_zone.lon.is_finite()
+    {
+        let label_lower = home_zone.name.trim().to_ascii_lowercase();
+        cfg.static_zones
+            .retain(|z| z.name.trim().to_ascii_lowercase() != label_lower);
+        cfg.static_zones.push(home_zone);
+    }
+
+    if let Some(theme_id) = input
+        .theme_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ts = now_ms();
+        let _ = crate::theme::write_local_theme_file(&state.data_dir, theme_id, ts);
+        let db = state.db.lock().await;
+        let _ = crate::theme::write_synced_theme(&db, &cfg.owner, &cfg.space, theme_id, ts);
+    }
+
+    if let Some(pack_id) = input
+        .pack_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let packs = load_wizard_packs();
+        if let Some(pack) = packs.into_iter().find(|p| p.id == pack_id) {
+            let (owner, space) = (cfg.owner.clone(), cfg.space.clone());
+            let db = state.db.lock().await;
+            let _ = db.apply_ontology_pack(&owner, &space, &pack, true);
+            let _ = save_ontology_pack_to_dir(&state.data_dir, &pack);
+            cfg.selected_pack_id = Some(pack.id);
+        }
+    }
+
+    cfg.onboarding_completed = true;
+    save_settings_file(&state.data_dir, &cfg)?;
+
+    {
+        let mut owner_lock = state.owner.lock().await;
+        *owner_lock = cfg.owner.clone();
+    }
+    {
+        let mut space_lock = state.space.lock().await;
+        *space_lock = cfg.space.clone();
+    }
+    {
+        let mut live_owner = state.live.owner.lock().await;
+        *live_owner = cfg.owner.clone();
+    }
+    {
+        let mut live_space = state.live.space.lock().await;
+        *live_space = cfg.space.clone();
+    }
+
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.refresh_space_authorization().await;
+        state.live.wake_notify.notify_one();
+    }
+    let _ = app.emit("kronis-updated", now_ms());
+    Ok(redact_settings_for_ui(cfg))
 }
 
 #[tauri::command]

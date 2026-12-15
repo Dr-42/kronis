@@ -119,9 +119,9 @@
         <div class="account-list">
           <div class="account-row" :class="{ active: !authState.active_user_hash }">
             <div class="account-row-left">
-              <div class="avatar-fallback avatar-sm">DR</div>
+              <div class="avatar-fallback avatar-sm">LU</div>
               <div class="account-row-text">
-                <strong>Dr-42 (Default)</strong>
+                <strong>Local Profile (Default)</strong>
                 <span class="profile-sub">Offline personal profile</span>
               </div>
             </div>

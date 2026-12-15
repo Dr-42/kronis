@@ -148,7 +148,7 @@
             <input
               type="text"
               v-model="newOfflineUserName"
-              placeholder="Add offline isolated user (e.g. Resident-2)"
+              placeholder="Add offline isolated user (e.g. Alice)"
             />
             <button
               type="button"
@@ -164,7 +164,7 @@
             <div class="peer-row">
               <div class="peer-main">
                 <span class="badge">DEFAULT</span>
-                <strong>Dr-42 (Local)</strong>
+                <strong>Local Profile</strong>
                 <span class="mono peer-addr">space: private</span>
               </div>
               <div class="peer-actions">
@@ -236,10 +236,70 @@
       </div>
 
       <div class="card">
+        <div class="section-label">Pair New Device (Signed LAN Invite)</div>
+        <p class="hub-desc">
+          Generate a signed <code>kronis://pair?...</code> invite on one device and paste it on another
+          to auto-configure peer sync and allowlist its Ed25519 key without manual IP/pubkey setup.
+        </p>
+
+        <div class="peer-actions" style="margin-bottom: 0.65rem; flex-wrap: wrap">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="pairingBusy"
+            @click="generatePairingInvite"
+          >
+            {{ pairingBusy ? 'Working...' : 'Generate Pairing Invite' }}
+          </button>
+          <span v-if="generatedInvite" class="info-sub">
+            Expires {{ new Date(generatedInvite.payload.expires_at_ms).toLocaleTimeString() }} ·
+            Hub: <code>{{ generatedInvite.payload.hub_addrs[0] || hubAddr }}</code>
+          </span>
+        </div>
+
+        <div v-if="generatedInvite" class="oauth-pending-box" style="margin-bottom: 0.75rem">
+          <div class="row-input">
+            <input
+              type="text"
+              readonly
+              :value="generatedInvite.invite_uri"
+              class="mono"
+              @focus="($event.target as HTMLInputElement).select()"
+            />
+            <button type="button" class="btn btn-sm" @click="copyInviteUri">
+              {{ inviteCopied ? 'Copied!' : 'Copy Invite' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="row-input">
+          <input
+            type="text"
+            v-model="pairInput"
+            placeholder="Paste kronis://pair?... invite URI or JSON here"
+          />
+          <input
+            type="text"
+            v-model="pairLabel"
+            placeholder="Optional label (e.g. Phone or Laptop)"
+          />
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="pairingBusy || !pairInput.trim()"
+            @click="acceptPairingInvite"
+          >
+            Pair &amp; Sync
+          </button>
+        </div>
+        <p v-if="pairNotice" class="save-ok">{{ pairNotice }}</p>
+      </div>
+
+      <div class="card">
         <div class="section-label">Watch Telemetry &amp; Zero-Config Companion Bridge (:11210)</div>
         <p class="hub-desc">
-          Watch (<code>OPWWE234</code>) switches offline-first with optimistic watchface updates and
-          auto-routes via Bluetooth Companion RFCOMM to Phone (works outdoors without Wi-Fi), Android
+          Paired Wear OS watches switch offline-first with optimistic watchface updates and
+          auto-route via Bluetooth Companion RFCOMM to Phone (works outdoors without Wi-Fi), Android
           NSD (<code>_kronis-hub._tcp.</code>), or cached LAN mesh hubs. Raw 50 Hz IMU samples stay in
           local JSONL buffers and never bloat <code>cr-sqlite</code>.
         </p>
@@ -253,14 +313,18 @@
             {{ saving ? 'Saving...' : 'Save Hub Addr' }}
           </button>
         </div>
+        <label class="hub-auth-toggle">
+          <input type="checkbox" v-model="requireSignedHub" @change="saveHub" />
+          <span>Require Ed25519 signed telemetry from paired keys (unpaired/unsigned batches rejected)</span>
+        </label>
         <p v-if="saveNotice" class="save-ok">{{ saveNotice }}</p>
       </div>
 
       <div class="card">
         <div class="section-label">Manual Mesh Peers</div>
         <div class="row-input" style="margin-bottom: 0.75rem">
-          <input type="text" v-model="newPeerLabel" placeholder="Peer label (e.g. desktop-fedora)" />
-          <input type="text" v-model="newPeerAddr" placeholder="192.168.1.42:11204" />
+          <input type="text" v-model="newPeerLabel" placeholder="Peer label (e.g. laptop or phone)" />
+          <input type="text" v-model="newPeerAddr" placeholder="peer-host:11204" />
           <button
             type="button"
             class="btn"
@@ -272,7 +336,7 @@
         </div>
 
         <div v-if="meshInfo.config.peers.length === 0" class="empty-msg">
-          No manual mesh peers configured yet.
+          No mesh peers paired yet. Generate a pairing invite above or add a manual peer address.
         </div>
 
         <div v-else class="peer-list">
@@ -280,6 +344,9 @@
             <div class="peer-main">
               <span class="badge badge-accent">{{ p.label }}</span>
               <span class="mono peer-addr">{{ p.addr }}</span>
+              <span v-if="p.pubkey_hex" class="badge mono" :title="p.pubkey_hex">
+                pk:{{ p.pubkey_hex.slice(0, 8) }}…
+              </span>
             </div>
             <div class="peer-actions">
               <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="syncPeer(p.addr)">
@@ -309,9 +376,11 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import ErrorDisplay from '../components/subviews/ErrorDisplay.vue';
 import AccountModal from '../components/modals/AccountModal.vue';
 import {
+  AcceptPairingResultDto,
   AuthStateDto,
   MeshInfoDto,
   MeshPeerDto,
+  PairingInviteDto,
   StartOAuthResultDto,
   SyncPeerResultDto,
   formatError,
@@ -334,6 +403,13 @@ export default defineComponent({
       authBusy: false,
       authNotice: '',
       hubAddr: '0.0.0.0:11210',
+      requireSignedHub: false,
+      generatedInvite: null as PairingInviteDto | null,
+      inviteCopied: false,
+      pairInput: '',
+      pairLabel: '',
+      pairingBusy: false,
+      pairNotice: '',
       newPeerLabel: '',
       newPeerAddr: '',
       saving: false,
@@ -352,6 +428,7 @@ export default defineComponent({
         ]);
         this.meshInfo = info;
         this.hubAddr = info.config.hub_addr;
+        this.requireSignedHub = Boolean(info.config.require_signed_hub);
         this.authState = auth;
         if (!this.oauthClientId && auth.oauth_client_id) {
           this.oauthClientId = auth.oauth_client_id;
@@ -451,8 +528,55 @@ export default defineComponent({
         this.authBusy = false;
       }
     },
-    async persistConfig(nextPeers?: MeshPeerDto[]) {
+    async generatePairingInvite() {
+      this.pairingBusy = true;
+      this.errorText = '';
+      this.pairNotice = '';
+      this.inviteCopied = false;
+      try {
+        this.generatedInvite = await invoke<PairingInviteDto>('create_pairing_invite', {
+          ttlMinutes: 15,
+        });
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.pairingBusy = false;
+      }
+    },
+    async copyInviteUri() {
+      if (!this.generatedInvite) return;
+      try {
+        await navigator.clipboard.writeText(this.generatedInvite.invite_uri);
+        this.inviteCopied = true;
+      } catch {
+        this.pairNotice = 'Select the invite URI box above and copy manually.';
+      }
+    },
+    async acceptPairingInvite() {
+      if (!this.pairInput.trim()) return;
+      this.pairingBusy = true;
+      this.errorText = '';
+      this.pairNotice = '';
+      try {
+        const res = await invoke<AcceptPairingResultDto>('accept_pairing_invite', {
+          inviteInput: this.pairInput.trim(),
+          customLabel: this.pairLabel.trim() || null,
+        });
+        this.pairInput = '';
+        this.pairLabel = '';
+        this.pairNotice = res.synced
+          ? `Paired ${res.paired_label} (${res.paired_addr}) and synced ${res.applied_changes} CRDT changes.`
+          : `Paired ${res.paired_label} (${res.paired_addr}). ${res.sync_error || ''}`.trim();
+        await this.loadMesh();
+      } catch (e) {
+        this.errorText = formatError(e);
+      } finally {
+        this.pairingBusy = false;
+      }
+    },
+    async persistConfig(nextPeers?: MeshPeerDto[], nextTrustedPubkeys?: string[]) {
       const peersToSave = nextPeers ?? this.meshInfo?.config.peers ?? [];
+      const trustedToSave = nextTrustedPubkeys ?? this.meshInfo?.config.trusted_pubkeys ?? [];
       this.saving = true;
       this.errorText = '';
       this.saveNotice = '';
@@ -461,10 +585,12 @@ export default defineComponent({
           config: {
             hub_addr: this.hubAddr.trim() || '0.0.0.0:11210',
             peers: peersToSave,
-            trusted_pubkeys: this.meshInfo?.config.trusted_pubkeys ?? [],
+            trusted_pubkeys: trustedToSave,
+            require_signed_hub: this.requireSignedHub,
           },
         });
         this.meshInfo = updated;
+        this.requireSignedHub = Boolean(updated.config.require_signed_hub);
         this.saveNotice = 'Mesh configuration saved.';
       } catch (e) {
         this.errorText = formatError(e);
@@ -490,8 +616,20 @@ export default defineComponent({
     },
     async removePeer(id: string) {
       if (!this.meshInfo) return;
+      const removed = this.meshInfo.config.peers.find((p) => p.id === id);
       const next = this.meshInfo.config.peers.filter((p) => p.id !== id);
-      await this.persistConfig(next);
+      let nextTrusted = this.meshInfo.config.trusted_pubkeys;
+      if (removed?.pubkey_hex) {
+        const stillUsed = next.some(
+          (p) => p.pubkey_hex && p.pubkey_hex.toLowerCase() === removed.pubkey_hex!.toLowerCase(),
+        );
+        if (!stillUsed) {
+          nextTrusted = nextTrusted.filter(
+            (k) => k.toLowerCase() !== removed.pubkey_hex!.toLowerCase(),
+          );
+        }
+      }
+      await this.persistConfig(next, nextTrusted);
     },
     async syncPeer(peerAddr: string) {
       this.saving = true;
@@ -679,6 +817,23 @@ export default defineComponent({
   color: var(--accent);
   font-weight: 700;
   font-size: 13px;
+}
+
+.hub-auth-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.7rem;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.hub-auth-toggle input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
 @media (max-width: 700px) {

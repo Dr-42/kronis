@@ -29,7 +29,8 @@ use kronis_sync::{
     AccountRegistry, Space, SpaceKind, SyncServerState,
 };
 use kronis_telemetry_hub::{
-    clear_pending_alert, handle_connection, write_hub_hint, write_pending_alert, HubArcSpan,
+    clear_pending_alert, handle_connection_with_trust, write_hub_hint, write_pending_alert,
+    HubArcSpan,
     HubGpsHint, HubWatchQuickPick, PendingBlockAlert, TelemetryBatch, TelemetryEvent as HubEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ use tokio::{
 
 use crate::{
     commands::{collect_activity_types_with_counts, human_activity_label, resolve_inference_in_db},
+    context_probe::{detect_device_context, DetectedContext},
     health_analytics::upsert_local_health_rollups,
     sun::{cached_sun_hours_or_fallback, refresh_sun_cache},
     theme::{
@@ -963,7 +965,7 @@ impl LiveRuntime {
     ) -> Result<LiveTelemetryDto, String> {
         let (batch_count, _event_count, created_from_watch) =
             self.ingest_new_jsonl_lines().await;
-        let ctx = detect_device_context(&self.data_dir).await;
+        let ctx = detect_device_context(&self.data_dir, ANDROID_SCREEN_ON.load(Ordering::Relaxed)).await;
         let ctx_changed = self.refresh_local_telemetry_context(&ctx).await;
 
         let mut presence_dirty = false;
@@ -2948,6 +2950,7 @@ pub fn spawn_background_services(
     });
 
     let hub_rt = runtime.clone();
+    let hub_self_pubkey_hex = pubkey_hex(&signing_key.verifying_key());
     tokio::spawn(async move {
         let cfg = load_mesh_config_file(&hub_rt.data_dir);
         let configured_addr = cfg.hub_addr;
@@ -2970,14 +2973,37 @@ pub fn spawn_background_services(
                     st.hub_error = None;
                 }
                 hub_rt.emit_event("kronis-updated", &now_ms());
+                let self_pubkey_hex = hub_self_pubkey_hex;
                 loop {
                     let Ok((stream, _peer)) = listener.accept().await else {
                         continue;
                     };
                     let dir = hub_rt.data_dir.clone();
                     let notify = hub_rt.wake_notify.clone();
+                    let own_pk = self_pubkey_hex.clone();
                     tokio::spawn(async move {
-                        if handle_connection(stream, &dir, false).await.is_ok() {
+                        let mesh_cfg = load_mesh_config_file(&dir);
+                        let allowlist: std::collections::HashSet<String> = mesh_cfg
+                            .trusted_pubkeys
+                            .into_iter()
+                            .chain(std::iter::once(own_pk))
+                            .map(|k| k.trim().to_ascii_lowercase())
+                            .filter(|k| !k.is_empty())
+                            .collect();
+                        let trust_opt = if mesh_cfg.require_signed_hub {
+                            Some(&allowlist)
+                        } else {
+                            None
+                        };
+                        if handle_connection_with_trust(
+                            stream,
+                            &dir,
+                            mesh_cfg.require_signed_hub,
+                            trust_opt,
+                        )
+                        .await
+                        .is_ok()
+                        {
                             notify.notify_one();
                         }
                     });
@@ -3106,176 +3132,6 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
         } else if meta.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             out.push(p);
         }
-    }
-}
-
-struct DetectedContext {
-    location_zone: String,
-    active_app: Option<String>,
-    screen_locked: bool,
-    is_night: bool,
-}
-
-async fn detect_device_context(data_dir: &Path) -> DetectedContext {
-    let settings = load_settings_file(data_dir);
-    let hour = Local::now().hour();
-    let is_night = !(6..22).contains(&hour);
-
-    if cfg!(target_os = "android") {
-        let screen_on = ANDROID_SCREEN_ON.load(Ordering::Relaxed);
-        return DetectedContext {
-            location_zone: settings.location_zone,
-            active_app: if screen_on {
-                Some("mobile_app".to_string())
-            } else {
-                None
-            },
-            screen_locked: !screen_on,
-            is_night,
-        };
-    }
-
-    let mut screen_locked = false;
-    for bin in ["qdbus-qt6", "qdbus"] {
-        if let Ok(o) = tokio::process::Command::new(bin)
-            .args([
-                "org.freedesktop.ScreenSaver",
-                "/ScreenSaver",
-                "GetActive",
-            ])
-            .output()
-            .await
-            && o.status.success() {
-                screen_locked = String::from_utf8_lossy(&o.stdout).trim() == "true";
-                break;
-            }
-    }
-
-    if !screen_locked {
-        for bin in ["qdbus-qt6", "qdbus"] {
-            if let Ok(o) = tokio::process::Command::new(bin)
-                .args([
-                    "--system",
-                    "org.freedesktop.login1",
-                    "/org/freedesktop/login1/user/self",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "org.freedesktop.login1.User",
-                    "IdleHint",
-                ])
-                .output()
-                .await
-                && o.status.success()
-                && String::from_utf8_lossy(&o.stdout).trim() == "true"
-            {
-                screen_locked = true;
-                break;
-            }
-        }
-    }
-
-    let active_app = if screen_locked {
-        None
-    } else {
-        detect_active_app().await
-    };
-
-    DetectedContext {
-        location_zone: settings.location_zone,
-        active_app,
-        screen_locked,
-        is_night,
-    }
-}
-
-async fn detect_active_app() -> Option<String> {
-    if let Ok(out) = tokio::process::Command::new("xdotool")
-        .args(["getactivewindow", "getwindowname"])
-        .output()
-        .await
-        && out.status.success() {
-            let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !title.is_empty() {
-                return Some(categorize_window_title(&title));
-            }
-        }
-
-    // Wayland fallback: rank foreground GUI apps by live CPU% (ignoring idle background windows)
-    if let Ok(out) = tokio::process::Command::new("ps")
-        .args(["-eo", "pcpu,comm", "--sort=-pcpu", "--no-headers"])
-        .output()
-        .await
-        && out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines().take(25) {
-                let mut cols = line.split_whitespace();
-                let cpu: f64 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                let comm = cols.next().unwrap_or("");
-                if cpu < 0.8 {
-                    continue;
-                }
-                let lower = comm.to_ascii_lowercase();
-                if lower != "steam"
-                    && lower != "steamwebhelper"
-                    && ["hollow", "silksong", "gamescope", "lutris", "heroic", "retroarch", "wine64-preloader", "steam_app"]
-                        .iter()
-                        .any(|k| lower.contains(k))
-                {
-                    return Some("gaming".to_string());
-                }
-                if lower.contains("anki") {
-                    return Some("anki".to_string());
-                }
-                if ["okular", "zathura", "evince", "xreader", "calibre"]
-                    .iter()
-                    .any(|k| lower.contains(k))
-                {
-                    return Some("pdf_reader".to_string());
-                }
-                if ["firefox", "chromium", "chrome", "brave", "zen-bin", "librewolf"]
-                    .iter()
-                    .any(|k| lower.contains(k))
-                {
-                    return Some("browser".to_string());
-                }
-                if ["nvim", "code", "rustrover", "zed", "antigravity", "helix", "emacs"]
-                    .iter()
-                    .any(|k| lower.contains(k))
-                {
-                    return Some("vscode".to_string());
-                }
-                if ["konsole", "kitty", "alacritty", "wezterm", "foot"]
-                    .iter()
-                    .any(|k| lower.contains(k))
-                {
-                    return Some("terminal".to_string());
-                }
-            }
-        }
-    None
-}
-
-fn categorize_window_title(title: &str) -> String {
-    let lower = title.to_ascii_lowercase();
-    if ["hollow", "steam", "lutris", "heroic", "minecraft", "game"]
-        .iter()
-        .any(|k| lower.contains(k))
-    {
-        "gaming".to_string()
-    } else if lower.contains("anki") {
-        "anki".to_string()
-    } else if lower.contains("okular") || lower.contains("zathura") || lower.contains(".pdf") {
-        "pdf_reader".to_string()
-    } else if lower.contains("nvim") || lower.contains("code") || lower.contains("rust") || lower.contains("antigravity") {
-        "vscode".to_string()
-    } else if ["konsole", "kitty", "alacritty", "wezterm", "terminal"]
-        .iter()
-        .any(|k| lower.contains(k))
-    {
-        "terminal".to_string()
-    } else if lower.contains("firefox") || lower.contains("chromium") || lower.contains("chrome") {
-        "browser".to_string()
-    } else {
-        "desktop_app".to_string()
     }
 }
 

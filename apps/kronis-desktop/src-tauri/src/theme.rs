@@ -115,14 +115,18 @@ pub struct AppSettingsDto {
     pub oauth_client_secret_configured: bool,
     #[serde(default)]
     pub ai_tier_override: Option<u16>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub selected_pack_id: Option<String>,
 }
 
 impl Default for AppSettingsDto {
     fn default() -> Self {
         Self {
-            owner: "dr42".to_string(),
+            owner: "local".to_string(),
             space: "private".to_string(),
-            display_name: "Dr-42".to_string(),
+            display_name: "Local User".to_string(),
             telemetry_hub_addr: default_hub_addr(),
             location_zone: default_location_zone(),
             gps_tracking_enabled: true,
@@ -136,6 +140,8 @@ impl Default for AppSettingsDto {
             oauth_client_secret: None,
             oauth_client_secret_configured: false,
             ai_tier_override: None,
+            onboarding_completed: false,
+            selected_pack_id: None,
         }
     }
 }
@@ -146,6 +152,8 @@ pub struct MeshPeerDto {
     pub label: String,
     pub addr: String,
     pub added_at_ms: i64,
+    #[serde(default)]
+    pub pubkey_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +164,8 @@ pub struct MeshConfigDto {
     pub peers: Vec<MeshPeerDto>,
     #[serde(default)]
     pub trusted_pubkeys: Vec<String>,
+    #[serde(default)]
+    pub require_signed_hub: bool,
 }
 
 impl Default for MeshConfigDto {
@@ -164,6 +174,7 @@ impl Default for MeshConfigDto {
             hub_addr: default_hub_addr(),
             peers: Vec::new(),
             trusted_pubkeys: Vec::new(),
+            require_signed_hub: false,
         }
     }
 }
@@ -199,13 +210,17 @@ pub fn detect_ai_tier_and_role(
     if cfg!(target_os = "android") {
         return (200, "phone_npu");
     }
-    let is_nixos = Path::new("/etc/NIXOS").exists()
+    let has_discrete_gpu = Path::new("/dev/nvidia0").exists()
+        || Path::new("/proc/driver/nvidia/version").exists();
+    let is_gpu_host = has_discrete_gpu
+        || Path::new("/etc/NIXOS").exists()
         || std::fs::read_to_string("/etc/os-release")
             .map(|s| s.to_ascii_lowercase().contains("id=nixos"))
             .unwrap_or(false)
-        || device_name.to_ascii_lowercase().contains("nixos");
-    if is_nixos {
-        return (300, "nixos_gpu");
+        || device_name.to_ascii_lowercase().contains("nixos")
+        || device_name.to_ascii_lowercase().contains("gpu");
+    if is_gpu_host {
+        return (300, "workstation_gpu");
     }
     fallback_ai_tier_for_device(device_kind, device_name)
 }

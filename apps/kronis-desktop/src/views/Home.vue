@@ -94,7 +94,7 @@
         <div v-if="quickTopTypes.length > 0" class="card quick-switch-card">
           <div class="quick-head">
             <span class="section-label" style="margin: 0">Frequent Tasks</span>
-            <span class="quick-hint">1-tap switch · synced to Watch</span>
+            <span class="quick-hint">1-tap switch · synced across devices</span>
           </div>
           <div class="quick-pills">
             <button
@@ -169,7 +169,7 @@
               cluster: {{ live.active_cluster_id }}
             </span>
             <span class="badge" v-if="live.ai_backend">
-              ai: {{ live.ai_backend === 'system_one_http' ? 'laya+cluster' : 'cluster+rules' }}
+              ai: {{ aiRuntimeBackend || (live.ai_backend === 'system_one_http' ? 'laya/cluster' : 'pattern+rules') }}
               <template v-if="live.ai_leader_device_name">
                 {{ live.is_this_device_ai_leader ? ` @ ${live.ai_leader_device_name}` : ` → ${live.ai_leader_device_name}` }}
               </template>
@@ -208,6 +208,7 @@
           :highlightedType="highlightedType"
           @splitBlock="openSplitModal"
           @adjustBlock="openAdjustModal"
+          @startFirst="activeModal = 'nextBlock'"
         />
       </div>
     </div>
@@ -265,6 +266,7 @@ import AdjustBlockModal from '../components/modals/AdjustBlockModal.vue';
 import ActivityIcon from '../components/common/ActivityIcon.vue';
 import {
   ActivityTypeDto,
+  AiRuntimeStatusDto,
   HomeStateDto,
   InferenceDto,
   LiveTelemetryDto,
@@ -299,13 +301,14 @@ export default defineComponent({
       dayOffset: 0,
       showInspector: false,
       highlightedType: null as string | null,
-      displayName: 'Dr-42',
+      displayName: 'Local User',
       activeBlock: null as TimeBlockRecord | null,
       blocks: [] as TimeBlockRecord[],
       activityTypes: [] as ActivityTypeDto[],
       microLabels: { hospital: [], home: [], universal: [] } as MicroLabelSet,
       pendingInferences: [] as InferenceDto[],
       live: null as LiveTelemetryDto | null,
+      aiRuntimeBackend: '',
       unlistenUpdated: null as UnlistenFn | null,
       lastMicroFeedback: '',
       activeModal: null as null | 'nextBlock' | 'addType' | 'split' | 'adjust',
@@ -343,6 +346,11 @@ export default defineComponent({
         this.pendingInferences = res.pending_inferences;
         this.displayName = res.display_name || res.owner;
         this.live = res.live;
+        invoke<AiRuntimeStatusDto>('get_ai_runtime_status')
+          .then((ai) => {
+            this.aiRuntimeBackend = ai.active_backend;
+          })
+          .catch(() => {});
       } catch (e) {
         this.errorText = formatError(e);
       } finally {

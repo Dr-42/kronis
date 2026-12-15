@@ -9,7 +9,7 @@ pub mod types;
 
 pub use error::{KronisError, Result};
 pub use fitness::{FitnessSnapshotDto, WorkoutWithRouteDto};
-pub use graph::KronisDb;
+pub use graph::{KronisDb, PackApplyReport};
 pub use types::{
     ActivityClusterPayload, ActivityTypePayload, CrrChange, DailyHealthSummaryPayload,
     DevicePresencePayload, Edge, InferenceBand, InferencePayload, MicroLabelPayload, Node,

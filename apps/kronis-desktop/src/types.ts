@@ -274,12 +274,101 @@ export interface MeshPeerDto {
   label: string;
   addr: string;
   added_at_ms: number;
+  pubkey_hex?: string | null;
 }
 
 export interface MeshConfigDto {
   hub_addr: string;
   peers: MeshPeerDto[];
   trusted_pubkeys: string[];
+  require_signed_hub?: boolean;
+}
+
+export interface PairingInvitePayloadDto {
+  v: number;
+  node_id: string;
+  pubkey_hex: string;
+  device_name: string;
+  device_kind: string;
+  owner: string;
+  space: string;
+  addrs: string[];
+  hub_addrs: string[];
+  issued_at_ms: number;
+  expires_at_ms: number;
+  signature: string;
+}
+
+export interface PairingInviteDto {
+  invite_uri: string;
+  payload: PairingInvitePayloadDto;
+}
+
+export interface AcceptPairingResultDto {
+  paired_label: string;
+  paired_addr: string;
+  hub_addr: string | null;
+  pubkey_hex: string;
+  synced: boolean;
+  applied_changes: number;
+  sync_error: string | null;
+}
+
+export interface AiRuntimeStatusDto {
+  platform: string;
+  native_laya_supported: boolean;
+  model_ready: boolean;
+  ort_dylib_ready: boolean;
+  engine_ready: boolean;
+  active_backend: string;
+  model_dir: string | null;
+  ort_dylib_path: string | null;
+  target_model_dir: string;
+  model_repo_url: string;
+  estimated_download_bytes: number;
+  download_in_progress: boolean;
+  system_one_enabled: boolean;
+  system_one_url: string;
+}
+
+export interface LayaDownloadProgressDto {
+  file: string;
+  file_index: number;
+  total_files: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress_pct: number;
+  done: boolean;
+  error: string | null;
+}
+
+export interface ActivityPackEntryDto {
+  name: string;
+  color_hex: string;
+  icon: string | null;
+  icon_path: string | null;
+  parent: string | null;
+  context_group: string | null;
+}
+
+export interface OntologyPackDto {
+  id: string;
+  name: string;
+  description: string;
+  activity_types: ActivityPackEntryDto[];
+}
+
+export interface PackApplyReportDto {
+  added: number;
+  updated: number;
+  removed_unused: number;
+  preserved_in_use: number;
+}
+
+export interface ApplyOntologyPackResultDto {
+  pack_id: string;
+  pack_name: string;
+  report: PackApplyReportDto;
 }
 
 export interface MeshInfoDto {
@@ -325,6 +414,8 @@ export interface AppSettingsDto {
   oauth_client_id?: string | null;
   oauth_client_secret?: string | null;
   oauth_client_secret_configured?: boolean;
+  onboarding_completed?: boolean;
+  selected_pack_id?: string | null;
 }
 
 export interface AccountSummaryDto {

@@ -112,6 +112,13 @@
         @saved="onSettingsSaved"
         @imported="onLegacyImported"
         @lockUpdated="onLockUpdated"
+        @openWizard="currentModal = 'wizard'"
+      />
+
+      <welcome-wizard-modal
+        v-if="currentModal === 'wizard'"
+        @themePreview="applyTheme($event, false)"
+        @completed="onWizardCompleted"
       />
 
       <account-modal
@@ -142,6 +149,7 @@ import ErrorDisplay from './components/subviews/ErrorDisplay.vue';
 import ThemeSelectorModal from './components/modals/ThemeSelectorModal.vue';
 import SettingsModal from './components/modals/SettingsModal.vue';
 import AccountModal from './components/modals/AccountModal.vue';
+import WelcomeWizardModal from './components/modals/WelcomeWizardModal.vue';
 import AppLockOverlay from './components/security/AppLockOverlay.vue';
 import ClockOutlineIcon from 'vue-material-design-icons/ClockOutline.vue';
 import HistoryIcon from 'vue-material-design-icons/History.vue';
@@ -174,6 +182,7 @@ export default defineComponent({
     ThemeSelectorModal,
     SettingsModal,
     AccountModal,
+    WelcomeWizardModal,
     AppLockOverlay,
     ClockOutlineIcon,
     HistoryIcon,
@@ -193,11 +202,12 @@ export default defineComponent({
         { to: '/mesh', label: 'Mesh', icon: 'AccessPointNetworkIcon' },
       ],
       asideOpen: false,
-      currentModal: null as null | 'theme' | 'settings' | 'account',
+      currentModal: null as null | 'theme' | 'settings' | 'account' | 'wizard',
       settingsSection: 'general' as 'general' | 'security',
+      onboardingChecked: false,
       activeTheme: 'void' as ThemeId,
       crsqliteLoaded: false,
-      owner: 'dr42',
+      owner: 'local',
       space: 'private',
       authState: null as AuthStateDto | null,
       lockState: null as DeviceLockStateDto | null,
@@ -221,11 +231,13 @@ export default defineComponent({
       document.documentElement.setAttribute('data-theme', themeId);
       this.activeTheme = themeId;
     },
-    async applyTheme(themeId: ThemeId) {
+    async applyTheme(themeId: ThemeId, closeModal = true) {
       try {
         await invoke('save_theme', { themeId });
         this.setDomTheme(themeId);
-        this.currentModal = null;
+        if (closeModal) {
+          this.currentModal = null;
+        }
       } catch (e) {
         this.globalError = formatError(e);
       }
@@ -247,6 +259,13 @@ export default defineComponent({
         this.lockState = lock;
         if (theme && theme !== this.activeTheme) {
           this.setDomTheme(theme);
+        }
+        if (!this.onboardingChecked) {
+          this.onboardingChecked = true;
+          const settings = await invoke<AppSettingsDto>('get_settings');
+          if (!settings.onboarding_completed && this.currentModal === null) {
+            this.currentModal = 'wizard';
+          }
         }
       } catch (e) {
         this.globalError = formatError(e);
@@ -323,6 +342,12 @@ export default defineComponent({
     },
     onLegacyImported() {
       this.refreshKey += 1;
+    },
+    async onWizardCompleted() {
+      this.onboardingChecked = true;
+      this.currentModal = null;
+      this.refreshKey += 1;
+      await this.refreshMeta();
     },
   },
   async mounted() {

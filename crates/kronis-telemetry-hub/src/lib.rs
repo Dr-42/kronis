@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -335,11 +336,44 @@ pub fn verify_batch_signature(
     }
 }
 
+/// Verifies batch signature and (when `require_signature` is true and `trusted_pubkeys`
+/// is supplied) enforces that the signer's hex Ed25519 pubkey is in the allowlist.
+pub fn verify_batch_signature_with_trust(
+    batch: &TelemetryBatch,
+    require_signature: bool,
+    trusted_pubkeys: Option<&HashSet<String>>,
+) -> Result<(), HubError> {
+    verify_batch_signature(batch, require_signature)?;
+    if require_signature
+        && let Some(allowlist) = trusted_pubkeys
+    {
+        let pk = batch.pubkey.as_deref().ok_or_else(|| {
+            HubError::Signature("signature and pubkey are required".to_string())
+        })?;
+        let trimmed = pk.trim();
+        let trusted = allowlist.iter().any(|k| k.trim().eq_ignore_ascii_case(trimmed));
+        if !trusted {
+            return Err(HubError::Signature(
+                "untrusted device pubkey (pair device first)".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_batch(batch: &TelemetryBatch, require_signature: bool) -> Result<(), HubError> {
+    validate_batch_with_trust(batch, require_signature, None)
+}
+
+pub fn validate_batch_with_trust(
+    batch: &TelemetryBatch,
+    require_signature: bool,
+    trusted_pubkeys: Option<&HashSet<String>>,
+) -> Result<(), HubError> {
     if batch.schema != 1 && batch.schema != 2 {
         return Err(HubError::UnsupportedSchema(batch.schema));
     }
-    verify_batch_signature(batch, require_signature)
+    verify_batch_signature_with_trust(batch, require_signature, trusted_pubkeys)
 }
 
 fn batch_unix_day(batch: &TelemetryBatch) -> i64 {
@@ -396,9 +430,18 @@ async fn write_reply(stream: &mut TcpStream, msg: &str) {
 }
 
 pub async fn handle_connection(
+    stream: TcpStream,
+    data_dir: &Path,
+    require_signature: bool,
+) -> Result<(), HubError> {
+    handle_connection_with_trust(stream, data_dir, require_signature, None).await
+}
+
+pub async fn handle_connection_with_trust(
     mut stream: TcpStream,
     data_dir: &Path,
     require_signature: bool,
+    trusted_pubkeys: Option<&HashSet<String>>,
 ) -> Result<(), HubError> {
     let mut len_buf = [0u8; 4];
     let read_hdr = tokio::time::timeout(
@@ -466,7 +509,7 @@ pub async fn handle_connection(
         }
     };
 
-    if let Err(err) = validate_batch(&batch, require_signature) {
+    if let Err(err) = validate_batch_with_trust(&batch, require_signature, trusted_pubkeys) {
         write_reply(&mut stream, &format!("error: {err}")).await;
         return Err(err);
     }
@@ -760,5 +803,34 @@ mod tests {
 
         handle.abort();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trust_allowlist_enforces_paired_pubkeys() {
+        let trusted_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let rogue_sk = SigningKey::from_bytes(&[22u8; 32]);
+        let trusted_pk = hex::encode(trusted_sk.verifying_key().to_bytes());
+        let mut allowlist = HashSet::new();
+        allowlist.insert(trusted_pk.to_uppercase());
+
+        let mut batch = TelemetryBatch {
+            schema: 2,
+            device_id: "watch-1".to_string(),
+            owner_id: "local".to_string(),
+            sent_at_ms: Some(1_700_006_400_000),
+            nonce: None,
+            signature: None,
+            pubkey: None,
+            samples: vec![],
+            events: vec![],
+        };
+        assert!(validate_batch_with_trust(&batch, true, Some(&allowlist)).is_err());
+
+        sign_batch(&mut batch, &trusted_sk, "n-trusted");
+        assert!(validate_batch_with_trust(&batch, true, Some(&allowlist)).is_ok());
+
+        sign_batch(&mut batch, &rogue_sk, "n-rogue");
+        let err = validate_batch_with_trust(&batch, true, Some(&allowlist)).unwrap_err();
+        assert!(err.to_string().contains("untrusted"));
     }
 }

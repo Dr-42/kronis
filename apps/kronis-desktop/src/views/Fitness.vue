@@ -59,7 +59,7 @@
             rest {{ telemetry?.summary.resting_hr_p10 ? Math.round(telemetry.summary.resting_hr_p10) : Math.round(snapshot.today.min_hr_bpm || 0) }} · max
             {{ telemetry?.summary.max_hr_bpm ? Math.round(telemetry.summary.max_hr_bpm) : Math.round(snapshot.today.max_hr_bpm || 0) }}
           </div>
-          <div class="kpi-sub" v-else>awaiting watch HR</div>
+          <div class="kpi-sub" v-else>optional wearable HR</div>
         </div>
         <div class="card kpi-card">
           <div class="section-label">Workouts Logged</div>
@@ -74,7 +74,7 @@
             {{ telemetry?.summary.worn_pct !== null && telemetry?.summary.worn_pct !== undefined ? telemetry.summary.worn_pct + '%' : '—' }}
           </div>
           <div class="kpi-sub">
-            {{ telemetry ? telemetry.summary.telemetry_events_scanned.toLocaleString() + ' probe events' : 'awaiting probe' }}
+            {{ telemetry ? telemetry.summary.telemetry_events_scanned.toLocaleString() + ' probe events' : 'optional wearable probe' }}
           </div>
         </div>
         <div class="card kpi-card">
@@ -98,7 +98,7 @@
             v-if="chartDailyHistory.length > 0"
             :dailySummaries="chartDailyHistory"
           />
-          <div v-else class="empty-msg">No daily health summaries recorded yet.</div>
+          <div v-else class="empty-msg">No daily health summaries recorded yet — pair a Wear OS watch or log a workout block anytime.</div>
         </div>
 
         <div class="card">
@@ -107,7 +107,7 @@
             <span class="badge" v-if="telemetry">{{ telemetry.hr_series.length }} bins</span>
           </div>
           <heart-rate-telemetry-chart v-if="telemetry" :telemetry="telemetry" />
-          <div v-else class="empty-msg">Loading watch physiological telemetry...</div>
+          <div v-else class="empty-msg">Loading physiological telemetry...</div>
         </div>
       </div>
 

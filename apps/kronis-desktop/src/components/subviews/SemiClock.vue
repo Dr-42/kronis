@@ -109,7 +109,7 @@
         </button>
       </div>
       <div class="legend-empty" v-else>
-        <span>No intervals in window</span>
+        <span>Start a block to paint your 24h dial</span>
       </div>
     </div>
     <div v-if="selectedSeg" class="arc-inspect-bar">
