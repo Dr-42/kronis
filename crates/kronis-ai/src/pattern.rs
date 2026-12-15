@@ -355,6 +355,7 @@ pub fn evaluate_pattern_snapshot(
         .to_ascii_lowercase();
 
     let mut cooccurrences: Vec<(String, String)> = Vec::new();
+    let mut seen_block_cluster_pairs: HashSet<(String, usize)> = HashSet::new();
     let mut circadian_hits: HashMap<String, usize> = HashMap::new();
     let mut confirmed_counts: HashMap<String, usize> = HashMap::new();
     let mut total_confirmed = 0usize;
@@ -364,7 +365,7 @@ pub fn evaluate_pattern_snapshot(
     let max_win_ms = latest.end_ms;
 
     let mut parsed_blocks: Vec<TimeBlockPayload> = Vec::with_capacity(MAX_CLUSTER_COOCCURRENCE_BLOCKS);
-    for node in block_nodes.into_iter().take(MAX_CLUSTER_COOCCURRENCE_BLOCKS) {
+    for (idx, node) in block_nodes.into_iter().take(MAX_CLUSTER_COOCCURRENCE_BLOCKS).enumerate() {
         if let Ok(tb) = serde_json::from_value::<TimeBlockPayload>(node.payload) {
             if !is_confirmed_source(&tb.source) {
                 continue;
@@ -381,11 +382,15 @@ pub fn evaluate_pattern_snapshot(
                 *circadian_hits.entry(key.clone()).or_insert(0) += 1;
             }
 
+            let block_idx = parsed_blocks.len();
             for ev in &tb.evidence {
-                if let Some(cid) = ev.strip_prefix("cluster:") {
+                if let Some(cid) = ev.strip_prefix("cluster:")
+                    && seen_block_cluster_pairs.insert((cid.to_string(), block_idx))
+                {
                     cooccurrences.push((cid.to_string(), tb.activity_type.clone()));
                 }
             }
+            let _ = idx;
             parsed_blocks.push(tb);
         }
     }
@@ -394,9 +399,13 @@ pub fn evaluate_pattern_snapshot(
         let mut w_mod = win.clone();
         w_mod.features.digital_absent = digital_absent;
         if let Some(cid) = match_physical_cluster_readonly(&clusters, &w_mod) {
-            for tb in &parsed_blocks {
+            for (block_idx, tb) in parsed_blocks.iter().enumerate() {
                 let b_end = tb.end_ms.unwrap_or(i64::MAX);
-                if tb.start_ms < w_mod.end_ms && b_end > w_mod.start_ms && max_win_ms >= min_win_ms {
+                if tb.start_ms < w_mod.end_ms
+                    && b_end > w_mod.start_ms
+                    && max_win_ms >= min_win_ms
+                    && seen_block_cluster_pairs.insert((cid.clone(), block_idx))
+                {
                     cooccurrences.push((cid.clone(), tb.activity_type.clone()));
                 }
             }
@@ -430,12 +439,23 @@ pub fn evaluate_pattern_snapshot(
         let key = cs.label.to_ascii_lowercase();
         let circ_bonus = (*circadian_hits.get(&key).unwrap_or(&0) as f32).min(5.0) * 0.03;
         let zone_bonus = (*zone_label_hits.get(&key).unwrap_or(&0) as f32).min(4.0) * 0.04;
-        let base_conf = (0.38
-            + (cs.p_label_given_cluster as f32) * 0.42
-            + (cs.score.clamp(0.0, 2.0) as f32) * 0.06
-            + circ_bonus
-            + zone_bonus)
-            .clamp(0.20, 0.96);
+        // A single catch-all sedentary cluster (total_clusters <= 1 or pmi <= 0.03) has near-zero
+        // discriminative power across activities; keep its prior low so it cannot trigger fake switches.
+        let discriminative = clusters.len() > 1 && cs.score > 0.03;
+        let base_conf = if discriminative {
+            (0.38
+                + (cs.p_label_given_cluster as f32) * 0.42
+                + (cs.score.clamp(0.0, 2.0) as f32) * 0.06
+                + circ_bonus
+                + zone_bonus)
+                .clamp(0.20, 0.96)
+        } else {
+            (0.24
+                + (cs.p_label_given_cluster as f32) * 0.14
+                + circ_bonus * 0.5
+                + zone_bonus * 0.5)
+                .clamp(0.20, 0.44)
+        };
 
         let mut evidence = vec![
             format!("cluster:{}", cluster_match.cluster_id),
@@ -469,7 +489,7 @@ pub fn evaluate_pattern_snapshot(
                 continue;
             }
             let freq = *confirmed_counts.get(label_lower).unwrap_or(circ_cnt);
-            let prior = (0.28 + ((*circ_cnt as f32) / (total_confirmed as f32)) * 0.45).clamp(0.25, 0.70);
+            let prior = (0.22 + ((*circ_cnt as f32) / (total_confirmed as f32)) * 0.24).clamp(0.20, 0.44);
             candidate_map.insert(
                 label_lower.clone(),
                 PatternMatchCandidate {

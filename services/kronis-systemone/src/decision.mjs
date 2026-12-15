@@ -35,9 +35,6 @@ export function selectDistinctChoices(req) {
   for (const p of req?.state?.pattern_priors ?? []) {
     pushIfAvailable(p.label);
   }
-  if (req?.state?.active_block) {
-    pushIfAvailable(req.state.active_block);
-  }
 
   const canonicalPriority = [
     'coding',
@@ -106,16 +103,16 @@ export function buildLayaInputs(req) {
     activity: {
       type: 'choice',
       instructions:
-        'Select the single best-matching current user activity from sensor motion, app focus, location zone, time of day, and historical cluster priors.',
+        'Select a DIFFERENT activity only if clear NEW sensor motion, active app, or zone evidence proves the user switched away from current_block. Avoid picking recent_rejections or noisy sedentary guesses.',
       criteria,
     },
     switch_warranted: {
       type: 'noul',
       instructions:
-        'Is the evidence strong enough to switch or propose a new activity block rather than staying idle/uncertain?',
+        'Is there strong NEW post-switch sensor/app evidence proving the user stopped current_block and began another activity?',
       criteria: {
-        true: 'Clear contextual/sensor evidence supports a specific activity block',
-        false: 'Ambiguous, noisy, or recently rejected signal',
+        true: 'Clear NEW contextual/sensor evidence supports switching to a different activity block',
+        false: 'Same sitting posture, weak cluster prior, ambiguous, or recently switched',
       },
     },
   };
@@ -153,10 +150,10 @@ export function toKronisResponse(layaResult, modelTag = 'laya-onnx') {
     : (scores[0]?.probability ?? 0);
   const switchProb = typeof sw?.noul === 'number' ? sw.noul : 0.75;
 
-  // Dampen mildly if Laya's noul gate strongly doubts switching, while preserving calibrated top choice.
+  // Dampen whenever Laya's switch_warranted noul gate is below 0.55 so low-conviction guesses stay suppressed.
   const calibratedConf =
-    switchProb < 0.35
-      ? Math.min(answerConf, Math.max(0.18, answerConf * 0.5 + switchProb * 0.3))
+    switchProb < 0.55
+      ? Math.min(answerConf, Math.max(0.18, answerConf * 0.45 + switchProb * 0.25))
       : answerConf;
 
   return {

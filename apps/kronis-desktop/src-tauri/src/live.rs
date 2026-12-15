@@ -1688,7 +1688,7 @@ impl LiveRuntime {
             return false;
         }
 
-        let (windows, signals, digital_absent) = if has_fresh_remote {
+        let (mut windows, signals, digital_absent) = if has_fresh_remote {
             let (_, rc) = remote_best.expect("checked above");
             let sig = ContextSignals {
                 location_zone: Some(rc.location_zone),
@@ -1712,15 +1712,40 @@ impl LiveRuntime {
             (local_windows, sig, local_digital_absent)
         };
 
+        let owner = self.owner.lock().await.clone();
+        let space = self.space.lock().await.clone();
+
+        // Filter rolling windows strictly to post-transition data so windows captured during
+        // the *previous* active block never bleed into switch proposals for the new block.
+        let (active_tb, last_closed_block) = {
+            let db = self.db.lock().await;
+            let active_tb = db.active_timeblock(&space).ok().flatten();
+            let recent_closed = db
+                .list_nodes_by_kind("TimeBlock", &space)
+                .ok()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|n| serde_json::from_value::<kronis_core::TimeBlockPayload>(n.payload).ok())
+                .filter_map(|tb| tb.end_ms.map(|e| (e, tb.activity_type)))
+                .max_by_key(|(e, _)| *e);
+            (active_tb, recent_closed)
+        };
+        if let Some(ref tb) = active_tb {
+            windows.retain(|w| w.end_ms > tb.payload.start_ms + 5_000);
+            if !force_pass && windows.len() < 2 {
+                return false;
+            }
+        }
+        if windows.is_empty() {
+            return false;
+        }
+
         let latest = &windows[windows.len() - 1];
         let mut features = latest.features.clone();
         features.digital_absent = digital_absent;
 
-        let owner = self.owner.lock().await.clone();
-        let space = self.space.lock().await.clone();
-
         // Stage 1: Persistent physical cluster match + multi-channel correlation table.
-        let (snap, scorer, recently_rejected, active_label, pending_nodes, choices) = {
+        let (snap, scorer, mut recently_rejected, active_label, pending_nodes, choices) = {
             let db = self.db.lock().await;
             let Ok(Some(snap)) = evaluate_pattern_snapshot(
                 &db,
@@ -1753,11 +1778,7 @@ impl LiveRuntime {
                 }
             }
 
-            let active_label = db
-                .active_timeblock(&space)
-                .ok()
-                .flatten()
-                .map(|b| b.payload.activity_type);
+            let active_label = active_tb.as_ref().map(|b| b.payload.activity_type.clone());
             let pending = db
                 .list_nodes_by_kind("ActivityInference", &space)
                 .unwrap_or_default();
@@ -1765,6 +1786,18 @@ impl LiveRuntime {
 
             (snap, scorer, recently_rejected, active_label, pending, choices)
         };
+
+        // Guard against immediate bounce-back to the block the user just closed (< 30 min ago).
+        let recent_closed_lower = last_closed_block
+            .as_ref()
+            .filter(|(end_ms, lbl)| {
+                now - *end_ms < 1_800_000
+                    && active_label.as_deref().map(|a| !a.eq_ignore_ascii_case(lbl)).unwrap_or(true)
+            })
+            .map(|(_, lbl)| lbl.to_ascii_lowercase());
+        if let Some(ref prev_lbl) = recent_closed_lower {
+            recently_rejected.insert(prev_lbl.clone());
+        }
 
         let motion_label = format!("{:?}", snap.motion_pattern).to_ascii_lowercase();
         let top_matches: Vec<PatternCandidateDto> = snap
@@ -1846,6 +1879,51 @@ impl LiveRuntime {
 
         if scored.band == InferenceBand::Suppress || scored.label == "unknown" {
             return false;
+        }
+        if !force_pass && scored.confidence < 0.55 {
+            return false;
+        }
+        let has_concrete_signal = scored.evidence.iter().any(|ev| {
+            ev.starts_with("app:")
+                || ev.starts_with("motion:high")
+                || ev.starts_with("motion:walking")
+                || ev.starts_with("tool:")
+        });
+        if !force_pass
+            && recent_closed_lower.as_deref() == Some(scored.label.to_ascii_lowercase().as_str())
+        {
+            return false;
+        }
+        if recent_closed_lower.as_deref() == Some(scored.label.to_ascii_lowercase().as_str())
+            && (!has_concrete_signal || scored.confidence < 0.88)
+        {
+            return false;
+        }
+        if !force_pass
+            && let Some(ref tb) = active_tb
+            && matches!(
+                tb.payload.source.as_str(),
+                "manual" | "manual_adjust" | "watch_microlabel" | "inference_accepted" | "widget"
+            )
+            && now - tb.payload.start_ms < 600_000
+            && !(has_concrete_signal && scored.confidence >= 0.88)
+        {
+            return false;
+        }
+        if scored.label.eq_ignore_ascii_case("sleep") {
+            let local_hour = Local::now().hour();
+            let actively_using = !digital_absent
+                || matches!(
+                    snap.motion_pattern,
+                    kronis_ai::MotionPattern::TypingLike
+                        | kronis_ai::MotionPattern::Walking
+                        | kronis_ai::MotionPattern::HighExertion
+                        | kronis_ai::MotionPattern::FineManualWork
+                )
+                || ((8..21).contains(&local_hour) && features.hr_mean > 62.0);
+            if actively_using {
+                return false;
+            }
         }
 
         {
@@ -3298,6 +3376,89 @@ mod tests {
         let failover_phone = rt.elect_ai_leader().await;
         assert_eq!(failover_phone.device_id, "dev-phone");
         assert!(!failover_phone.is_self);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn evaluate_ai_does_not_bounce_back_to_just_closed_block() {
+        let dir = std::env::temp_dir().join(format!("kronis-ai-nobounce-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Mutex::new(KronisDb::open(&dir.join("kronis.db")).unwrap()));
+        let now = now_ms();
+        {
+            let lock = db.lock().await;
+            lock.seed_day_one("dr42", "private").unwrap();
+            // User was doing academic admin, then manually switched to coffee 45s ago.
+            lock.start_or_switch_timeblock(
+                "dr42",
+                "private",
+                now - 600_000,
+                "admin.academic",
+                "Academic Admin",
+                "manual",
+                vec!["ui:manual".to_string(), "cluster:cluster-phys-0000".to_string()],
+            )
+            .unwrap();
+            lock.start_or_switch_timeblock(
+                "dr42",
+                "private",
+                now - 45_000,
+                "break.meal",
+                "Coffee",
+                "manual",
+                vec!["ui:manual".to_string()],
+            )
+            .unwrap();
+        }
+
+        let owner = Arc::new(Mutex::new("dr42".to_string()));
+        let space = Arc::new(Mutex::new("private".to_string()));
+        let key = Arc::new(SigningKey::from_bytes(&[9u8; 32]));
+        let rt = LiveRuntime::new(
+            dir.clone(),
+            db.clone(),
+            owner,
+            space,
+            key,
+            "dev-fed".to_string(),
+            "saheli-lappy".to_string(),
+            "desktop".to_string(),
+            "127.0.0.1:11210".to_string(),
+            "home".to_string(),
+        );
+
+        // Push sedentary events spanning before & after switch
+        {
+            let mut buf = rt.rolling_events.lock().await;
+            for offset in [-120_000i64, -90_000, -35_000, -15_000, -5_000] {
+                buf.push_back(AiEvent {
+                    ts_ms: now + offset,
+                    kind: "accel".to_string(),
+                    values: vec![0.1, 0.0, 9.81],
+                    value: None,
+                    state: None,
+                    flag: None,
+                    extra: Map::new(),
+                });
+            }
+        }
+
+        let ctx = DetectedContext {
+            location_zone: "home".to_string(),
+            active_app: None,
+            screen_locked: false,
+            is_night: false,
+        };
+        let emitted = rt.evaluate_ai(ctx, true, false).await;
+        assert!(!emitted, "must not bounce back to admin.academic right after switching to Coffee");
+
+        let pending = db
+            .lock()
+            .await
+            .list_nodes_by_kind("ActivityInference", "private")
+            .unwrap();
+        assert!(pending.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

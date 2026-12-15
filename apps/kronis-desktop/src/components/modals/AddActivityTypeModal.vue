@@ -92,19 +92,39 @@
             </div>
           </div>
 
+          <div class="icon-search-row">
+            <input
+              type="text"
+              v-model="iconSearch"
+              placeholder="Search 7,400+ Material icons (e.g. dna, stethoscope, coffee, terminal)…"
+            />
+            <button
+              v-if="iconSearch"
+              type="button"
+              class="btn btn-sm"
+              @click="iconSearch = ''"
+            >
+              Clear
+            </button>
+            <span class="mono icon-search-meta">{{ searchStatusText }}</span>
+          </div>
+
           <div class="icon-grid">
             <button
               v-for="opt in mergedIconOptions"
-              :key="opt.id + ':' + (opt.path ? 'web' : 'builtin')"
+              :key="opt.id + ':' + (opt.path ? 'path' : 'builtin')"
               type="button"
               class="icon-tile"
               :class="{ active: icon === opt.id && (opt.path || '') === (iconPath || '') }"
               :style="icon === opt.id ? { borderColor: colorHex, color: colorHex } : {}"
-              :title="opt.path ? `${opt.label} (offline web copy)` : opt.label"
+              :title="opt.label + ' (' + opt.id + ')'"
               @click="selectIconOption(opt)"
             >
               <activity-icon :name="opt.id" :iconPath="opt.path || ''" :size="18" />
             </button>
+            <div v-if="mergedIconOptions.length === 0" class="icon-empty-hint">
+              No matching icons in catalog — try another keyword or use "From Web".
+            </div>
           </div>
         </div>
 
@@ -186,7 +206,11 @@ export default defineComponent({
       webQuery: '',
       fetchingWeb: false,
       webError: '',
+      iconSearch: '',
       cachedWebIcons: [] as CachedWebIconDto[],
+      catalogIcons: [] as [string, string][],
+      catalogLoaded: false,
+      totalSearchHits: 0,
       iconOptions: MATERIAL_ICON_OPTIONS,
       presets: [
         '#6c63ff',
@@ -214,28 +238,78 @@ export default defineComponent({
       }));
     },
     mergedIconOptions(): IconGridItem[] {
+      const q = this.iconSearch.trim().toLowerCase().replace(/\s+/g, '-');
       const seen = new Set<string>();
-      const out: IconGridItem[] = [];
+      const baseList: IconGridItem[] = [];
       for (const c of this.cachedWebIcons) {
         if (!seen.has(c.id)) {
           seen.add(c.id);
-          out.push({ id: c.id, label: c.label, path: c.path });
+          baseList.push({ id: c.id, label: c.label, path: c.path });
         }
       }
       if (this.iconPath && !seen.has(this.icon)) {
         seen.add(this.icon);
-        out.unshift({ id: this.icon, label: this.icon, path: this.iconPath });
+        baseList.unshift({ id: this.icon, label: this.icon, path: this.iconPath });
       }
       for (const opt of this.iconOptions) {
         if (!seen.has(opt.id)) {
           seen.add(opt.id);
-          out.push({ id: opt.id, label: opt.label });
+          baseList.push({ id: opt.id, label: opt.label });
         }
       }
-      return out;
+
+      if (!q) {
+        this.totalSearchHits = baseList.length;
+        return baseList;
+      }
+
+      const rawQ = this.iconSearch.trim().toLowerCase();
+      const exactOrPrefix: IconGridItem[] = [];
+      const substring: IconGridItem[] = [];
+      const pushMatch = (item: IconGridItem) => {
+        const lid = item.id.toLowerCase();
+        const llbl = item.label.toLowerCase();
+        if (lid === q || lid.startsWith(q) || llbl.startsWith(rawQ)) {
+          exactOrPrefix.push(item);
+        } else if (lid.includes(q) || llbl.includes(rawQ)) {
+          substring.push(item);
+        }
+      };
+
+      for (const item of baseList) {
+        pushMatch(item);
+      }
+      for (const pair of this.catalogIcons) {
+        const slug = pair[0];
+        if (seen.has(slug)) continue;
+        if (slug === q || slug.startsWith(q)) {
+          seen.add(slug);
+          exactOrPrefix.push({ id: slug, label: slug, path: pair[1] });
+        } else if (slug.includes(q)) {
+          seen.add(slug);
+          substring.push({ id: slug, label: slug, path: pair[1] });
+        }
+      }
+
+      const combined = [...exactOrPrefix, ...substring];
+      this.totalSearchHits = combined.length;
+      return combined.slice(0, 96);
+    },
+    searchStatusText(): string {
+      const q = this.iconSearch.trim();
+      if (!q) {
+        return this.catalogLoaded ? `${this.catalogIcons.length} offline` : '31 curated';
+      }
+      if (this.totalSearchHits > 96) {
+        return `96 / ${this.totalSearchHits}`;
+      }
+      return `${this.totalSearchHits} found`;
     },
     selectedIconLabel(): string {
-      return this.mergedIconOptions.find((o) => o.id === this.icon)?.label || this.icon || 'Tag';
+      const found = this.mergedIconOptions.find((o) => o.id === this.icon)
+        || this.cachedWebIcons.find((o) => o.id === this.icon)
+        || this.iconOptions.find((o) => o.id === this.icon);
+      return found?.label || this.icon || 'Tag';
     },
   },
   async mounted() {
@@ -243,6 +317,18 @@ export default defineComponent({
       this.cachedWebIcons = await invoke<CachedWebIconDto[]>('list_cached_material_icons');
     } catch {
       this.cachedWebIcons = [];
+    }
+    try {
+      const resp = await fetch('/mdi-catalog.json');
+      if (resp.ok) {
+        const parsed = (await resp.json()) as [string, string][];
+        if (Array.isArray(parsed)) {
+          this.catalogIcons = parsed;
+          this.catalogLoaded = true;
+        }
+      }
+    } catch {
+      this.catalogIcons = [];
     }
   },
   methods: {
@@ -380,6 +466,32 @@ export default defineComponent({
 .web-fetch-err {
   font-size: 11px;
   color: var(--red);
+}
+
+.icon-search-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.45rem;
+}
+
+.icon-search-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.icon-search-meta {
+  font-size: 10px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.icon-empty-hint {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--text-2);
+  text-align: center;
+  padding: 0.6rem 0.25rem;
 }
 
 .icon-preview-row {
