@@ -74,6 +74,7 @@
       <div class="left-col">
         <semi-clock
           class="hero-semiclock"
+          data-tour="semiclock"
           :blocks="blocks"
           :activeBlock="activeBlock"
           :activityTypes="activityTypes"
@@ -85,6 +86,7 @@
         />
 
         <status
+          data-tour="status-card"
           :displayName="displayName"
           :activeBlock="activeBlock"
           :activityTypes="activityTypes"
@@ -114,7 +116,7 @@
           </div>
         </div>
 
-        <div v-if="live" class="live-pulse-card card">
+        <div v-if="live" class="live-pulse-card card" data-tour="live-pulse">
           <div class="live-pulse-top">
             <div class="pulse-summary">
               <span class="pulse-dot" :class="{ live: live.hub_running }"></span>
@@ -178,6 +180,7 @@
         </div>
 
         <micro-label-deck
+          data-tour="micro-deck"
           :microLabels="microLabels"
           :activityTypes="activityTypes"
           :activeActivityType="activeBlock ? activeBlock.payload.activity_type : ''"
@@ -187,7 +190,7 @@
         />
       </div>
 
-      <div class="right-col">
+      <div class="right-col" data-tour="time-cards">
         <div class="cards-header">
           <span class="section-label" style="margin: 0">
             Contiguous Intervals ({{ blocks.length }})

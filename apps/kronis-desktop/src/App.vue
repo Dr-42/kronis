@@ -19,6 +19,7 @@
         @openAccountModal="currentModal = 'account'"
         @openMesh="$router.push('/mesh')"
         @openWizard="currentModal = 'wizard'"
+        @openTour="startHowToUseTour"
         @signOut="signOutAccount"
         @lockNow="lockAppNow"
       />
@@ -80,7 +81,7 @@
           <router-view :key="refreshKey" />
         </main>
 
-        <nav class="mobile-bottom-nav" aria-label="Primary sections">
+        <nav class="mobile-bottom-nav" data-tour="bottom-nav" aria-label="Primary sections">
           <router-link
             v-for="item in mobileNavItems"
             :key="item.to"
@@ -109,12 +110,19 @@
         @imported="onLegacyImported"
         @lockUpdated="onLockUpdated"
         @openWizard="currentModal = 'wizard'"
+        @openTour="startHowToUseTour"
       />
 
       <welcome-wizard-modal
         v-if="currentModal === 'wizard'"
         @themePreview="applyTheme($event, false)"
         @completed="onWizardCompleted"
+      />
+
+      <how-to-use-tour
+        v-if="tourOpen"
+        @requestAside="asideOpen = $event"
+        @close="tourOpen = false"
       />
 
       <account-modal
@@ -146,6 +154,7 @@ import ThemeSelectorModal from './components/modals/ThemeSelectorModal.vue';
 import SettingsModal from './components/modals/SettingsModal.vue';
 import AccountModal from './components/modals/AccountModal.vue';
 import WelcomeWizardModal from './components/modals/WelcomeWizardModal.vue';
+import HowToUseTour from './components/modals/HowToUseTour.vue';
 import AppLockOverlay from './components/security/AppLockOverlay.vue';
 import ClockOutlineIcon from 'vue-material-design-icons/ClockOutline.vue';
 import HistoryIcon from 'vue-material-design-icons/History.vue';
@@ -179,6 +188,7 @@ export default defineComponent({
     SettingsModal,
     AccountModal,
     WelcomeWizardModal,
+    HowToUseTour,
     AppLockOverlay,
     ClockOutlineIcon,
     HistoryIcon,
@@ -198,6 +208,7 @@ export default defineComponent({
         { to: '/mesh', label: 'Mesh', icon: 'AccessPointNetworkIcon' },
       ],
       asideOpen: false,
+      tourOpen: false,
       currentModal: null as null | 'theme' | 'settings' | 'account' | 'wizard',
       settingsSection: 'general' as 'general' | 'security',
       onboardingChecked: false,
@@ -339,11 +350,26 @@ export default defineComponent({
     onLegacyImported() {
       this.refreshKey += 1;
     },
-    async onWizardCompleted() {
+    async onWizardCompleted(payload?: { startTour?: boolean }) {
       this.onboardingChecked = true;
       this.currentModal = null;
       this.refreshKey += 1;
       await this.refreshMeta();
+      if (payload?.startTour) {
+        await this.startHowToUseTour();
+      }
+    },
+    async startHowToUseTour() {
+      this.currentModal = null;
+      this.asideOpen = false;
+      if (this.$route.path !== '/') {
+        await this.$router.push('/');
+      }
+      this.$nextTick(() => {
+        window.setTimeout(() => {
+          this.tourOpen = true;
+        }, 120);
+      });
     },
   },
   async mounted() {
@@ -380,6 +406,10 @@ export default defineComponent({
     window.addEventListener('focus', this.onUserActivityPing);
 
     window.androidBackCallback = () => {
+      if (this.tourOpen) {
+        this.tourOpen = false;
+        return false;
+      }
       if (this.currentModal !== null) {
         this.currentModal = null;
         return false;

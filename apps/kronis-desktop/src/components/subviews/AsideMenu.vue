@@ -8,7 +8,7 @@
       </button>
     </div>
 
-    <div class="nav-sections">
+    <div class="nav-sections" data-tour="sidebar-prefs">
       <div class="menu-group-label">Preferences</div>
 
       <button type="button" class="nav-item" @click="trigger('openSettings')">
@@ -46,6 +46,11 @@
       <button type="button" class="nav-item" @click="trigger('openWizard')">
         <replay-icon :size="16" />
         <span>Replay Onboarding</span>
+      </button>
+
+      <button type="button" class="nav-item" @click="trigger('openTour')">
+        <compass-outline-icon :size="16" />
+        <span>How to Use</span>
       </button>
     </div>
 
@@ -105,6 +110,7 @@ import LockIcon from 'vue-material-design-icons/Lock.vue';
 import LogoutIcon from 'vue-material-design-icons/Logout.vue';
 import LanIcon from 'vue-material-design-icons/Lan.vue';
 import ReplayIcon from 'vue-material-design-icons/Replay.vue';
+import CompassOutlineIcon from 'vue-material-design-icons/CompassOutline.vue';
 import { DeviceLockMode } from '../../types';
 
 export default defineComponent({
@@ -118,6 +124,7 @@ export default defineComponent({
     LogoutIcon,
     LanIcon,
     ReplayIcon,
+    CompassOutlineIcon,
   },
   props: {
     isOpen: {
@@ -161,6 +168,7 @@ export default defineComponent({
     'openAccountModal',
     'openMesh',
     'openWizard',
+    'openTour',
     'signOut',
     'lockNow',
   ],
@@ -202,6 +210,7 @@ export default defineComponent({
         | 'openAccountModal'
         | 'openMesh'
         | 'openWizard'
+        | 'openTour'
         | 'signOut'
         | 'lockNow'
     ) {

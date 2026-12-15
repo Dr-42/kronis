@@ -247,9 +247,14 @@
               Switch starter blocks without deleting any activity types already logged in your timeline.
             </p>
           </div>
-          <button type="button" class="btn btn-sm" @click="$emit('openWizard')">
-            Replay Onboarding
-          </button>
+          <div style="display: flex; gap: 0.4rem; flex-wrap: wrap">
+            <button type="button" class="btn btn-sm" @click="$emit('openTour')">
+              How to Use
+            </button>
+            <button type="button" class="btn btn-sm" @click="$emit('openWizard')">
+              Replay Onboarding
+            </button>
+          </div>
         </div>
         <div v-if="packOptions.length" class="import-row">
           <div style="flex: 1 1 220px; min-width: 0">
@@ -332,7 +337,7 @@ export default defineComponent({
       default: 'general',
     },
   },
-  emits: ['close', 'saved', 'imported', 'lockUpdated', 'openWizard'],
+  emits: ['close', 'saved', 'imported', 'lockUpdated', 'openWizard', 'openTour'],
   data() {
     return {
       form: {

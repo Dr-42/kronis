@@ -263,6 +263,11 @@
             <li>Wear OS Watch: companion auto-discovers this device on LAN (<code>:11210</code>) or routes via Bluetooth through your Android phone outdoors.</li>
           </ul>
         </div>
+
+        <label class="wiz-tour-toggle">
+          <input type="checkbox" v-model="startTourAfter" />
+          <span>Show step-by-step animated &ldquo;How to Use&rdquo; walkthrough after launch</span>
+        </label>
       </div>
 
       <div class="modal-actions wizard-footer">
@@ -344,6 +349,7 @@ export default defineComponent({
       pairInput: '',
       pairingBusy: false,
       pairNotice: '',
+      startTourAfter: true,
       busy: false,
       errorText: '',
       zoneOptions: [
@@ -424,7 +430,7 @@ export default defineComponent({
       this.errorText = '';
       try {
         const saved = await invoke<AppSettingsDto>('complete_onboarding', { input: {} });
-        this.$emit('completed', saved);
+        this.$emit('completed', { settings: saved, startTour: false });
       } catch (e) {
         this.errorText = formatError(e);
       } finally {
@@ -457,7 +463,7 @@ export default defineComponent({
                 : null,
           },
         });
-        this.$emit('completed', saved);
+        this.$emit('completed', { settings: saved, startTour: this.startTourAfter });
       } catch (e) {
         this.errorText = formatError(e);
       } finally {
@@ -693,6 +699,22 @@ export default defineComponent({
   font-size: 11px;
   color: var(--text-2);
   line-height: 1.5;
+}
+
+.wiz-tour-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.wiz-tour-toggle input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
 .laya-progress-wrap {
