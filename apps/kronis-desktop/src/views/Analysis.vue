@@ -477,7 +477,8 @@ export default defineComponent({
 
 <style scoped>
 .analysis-view {
-  padding: 1.25rem 1.5rem 2rem;
+  padding: clamp(0.85rem, 2.2vw, 1.45rem);
+  padding-bottom: 2rem;
   width: 100%;
   display: flex;
   flex-direction: column;

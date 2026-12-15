@@ -40,7 +40,10 @@ data class WatchUiSnapshot(
     val activeColorHex: String,
     val activeIcon: String = "",
     val activeIconPath: String = "",
-    val quickPicks: List<WatchQuickPick>
+    val quickPicks: List<WatchQuickPick>,
+    val activeStartMs: Long = 0L,
+    val localSwitchTsMs: Long = 0L,
+    val pendingSyncCount: Int = 0
 )
 
 object WatchMenuCache {
@@ -51,6 +54,9 @@ object WatchMenuCache {
     private const val KEY_ACTIVE_COLOR = "active_color"
     private const val KEY_ACTIVE_ICON = "active_icon"
     private const val KEY_ACTIVE_ICON_PATH = "active_icon_path"
+    private const val KEY_ACTIVE_START_MS = "active_start_ms"
+    private const val KEY_LOCAL_SWITCH_TS_MS = "local_switch_ts_ms"
+    private const val KEY_PENDING_SYNC_COUNT = "pending_sync_count"
     private const val KEY_QUICK_PICKS = "watch_quick_picks"
 
     private val defaultQuickPicks = listOf(
@@ -156,6 +162,97 @@ object WatchMenuCache {
         }
     }
 
+    /** Boosts overly dark category colors on AMOLED dark watch themes so icons stay crisp. */
+    fun legibleIconColor(rawColor: Int, isLightTheme: Boolean): Int {
+        if (isLightTheme) return rawColor
+        val r = Color.red(rawColor) / 255f
+        val g = Color.green(rawColor) / 255f
+        val b = Color.blue(rawColor) / 255f
+        val luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        if (luminance >= 0.24f) return rawColor
+        val hsv = FloatArray(3)
+        Color.colorToHSV(rawColor, hsv)
+        hsv[1] = minOf(hsv[1], 0.65f)
+        hsv[2] = maxOf(hsv[2], 0.88f)
+        return Color.HSVToColor(hsv)
+    }
+
+    fun applyLocalOptimisticSwitch(
+        context: Context,
+        canonical: String,
+        label: String,
+        colorHex: String,
+        icon: String,
+        iconPath: String,
+        switchTsMs: Long = System.currentTimeMillis()
+    ) {
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val current = read(appCtx)
+        val updatedPicks = current.quickPicks.toMutableList()
+        val existingIdx = updatedPicks.indexOfFirst {
+            it.name.equals(canonical, ignoreCase = true) || it.label.equals(label, ignoreCase = true)
+        }
+        val pickedColor = if (existingIdx >= 0) updatedPicks[existingIdx].colorHex else colorHex
+        val pickedIcon = if (existingIdx >= 0) updatedPicks[existingIdx].icon else icon
+        val pickedIconPath = if (existingIdx >= 0) updatedPicks[existingIdx].iconPath else iconPath
+        val resolvedTitle = label.ifEmpty { canonical }
+        val resolvedIcon = WatchMaterialIcons.resolveName(pickedIcon, resolvedTitle)
+
+        if (existingIdx >= 0) {
+            val old = updatedPicks[existingIdx]
+            updatedPicks[existingIdx] = old.copy(count = old.count + 1)
+        }
+        val picksArr = JSONArray()
+        for (p in updatedPicks) {
+            picksArr.put(JSONObject().apply {
+                put("name", p.name)
+                put("label", p.label)
+                put("color_hex", p.colorHex)
+                put("icon", p.icon)
+                if (p.iconPath.isNotEmpty()) put("icon_path", p.iconPath)
+                put("count", p.count)
+            })
+        }
+
+        prefs.edit()
+            .putString(KEY_ACTIVE_TITLE, resolvedTitle)
+            .putString(KEY_ACTIVE_COLOR, pickedColor)
+            .putString(KEY_ACTIVE_ICON, resolvedIcon)
+            .apply {
+                if (pickedIconPath.isNotEmpty()) putString(KEY_ACTIVE_ICON_PATH, pickedIconPath)
+                else remove(KEY_ACTIVE_ICON_PATH)
+            }
+            .putLong(KEY_ACTIVE_START_MS, switchTsMs)
+            .putLong(KEY_LOCAL_SWITCH_TS_MS, switchTsMs)
+            .putInt(KEY_PENDING_SYNC_COUNT, current.pendingSyncCount + 1)
+            .putString(KEY_QUICK_PICKS, picksArr.toString())
+            .apply()
+
+        WatchFaceState.applyOptimisticBlock(
+            context = appCtx,
+            title = resolvedTitle,
+            colorHex = pickedColor,
+            icon = resolvedIcon,
+            iconPath = pickedIconPath,
+            startMs = switchTsMs
+        )
+    }
+
+    fun clearPendingSync(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_PENDING_SYNC_COUNT, 0)
+            .putLong(KEY_LOCAL_SWITCH_TS_MS, 0L)
+            .apply()
+    }
+
+    private fun cleanJsonStr(obj: JSONObject?, key: String): String {
+        if (obj == null || obj.isNull(key)) return ""
+        val raw = obj.optString(key, "").trim()
+        return if (raw.equals("null", ignoreCase = true)) "" else raw
+    }
+
     fun updateFromHubReply(context: Context, hubReply: JSONObject?) {
         if (hubReply == null) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -171,32 +268,33 @@ object WatchMenuCache {
         val prevIcon = prefs.getString(KEY_ACTIVE_ICON, "") ?: ""
         val prevIconPath = prefs.getString(KEY_ACTIVE_ICON_PATH, "") ?: ""
         val prevColor = prefs.getString(KEY_ACTIVE_COLOR, "") ?: ""
+        val localSwitchTs = prefs.getLong(KEY_LOCAL_SWITCH_TS_MS, 0L)
+        val hubStartMs = hubReply.optLong("active_start_ms", 0L)
 
         val theme = hubReply.optString("active_theme", "").trim().lowercase()
         if (theme.isNotEmpty()) {
             ed.putString(KEY_THEME_ID, theme)
         }
 
-        val activeTitle = hubReply.optString("active_title", "").trim()
-        if (activeTitle.isNotEmpty()) {
-            ed.putString(KEY_ACTIVE_TITLE, activeTitle)
-        }
+        // Preserve any newer offline local switch until Hub reply catches up to it.
+        val hubIsFreshOrSynced = localSwitchTs == 0L || hubStartMs >= localSwitchTs
+        val activeTitle = cleanJsonStr(hubReply, "active_title")
+        val activeColor = cleanJsonStr(hubReply, "active_color")
+        val activeIcon = cleanJsonStr(hubReply, "active_icon")
+        val activeIconPath = cleanJsonStr(hubReply, "active_icon_path")
 
-        val activeColor = hubReply.optString("active_color", "").trim()
-        if (activeColor.isNotEmpty()) {
-            ed.putString(KEY_ACTIVE_COLOR, activeColor)
-        }
-
-        val activeIcon = hubReply.optString("active_icon", "").trim()
-        if (activeIcon.isNotEmpty()) {
-            ed.putString(KEY_ACTIVE_ICON, activeIcon)
-        }
-
-        val activeIconPath = hubReply.optString("active_icon_path", "").trim()
-        if (activeIconPath.isNotEmpty()) {
-            ed.putString(KEY_ACTIVE_ICON_PATH, activeIconPath)
-        } else if (activeIcon.isNotEmpty()) {
-            ed.remove(KEY_ACTIVE_ICON_PATH)
+        if (hubIsFreshOrSynced) {
+            if (activeTitle.isNotEmpty()) ed.putString(KEY_ACTIVE_TITLE, activeTitle)
+            if (activeColor.isNotEmpty()) ed.putString(KEY_ACTIVE_COLOR, activeColor)
+            if (activeIcon.isNotEmpty()) ed.putString(KEY_ACTIVE_ICON, activeIcon)
+            if (activeIconPath.isNotEmpty()) {
+                ed.putString(KEY_ACTIVE_ICON_PATH, activeIconPath)
+            } else if (activeIcon.isNotEmpty()) {
+                ed.remove(KEY_ACTIVE_ICON_PATH)
+            }
+            if (hubStartMs > 0L) ed.putLong(KEY_ACTIVE_START_MS, hubStartMs)
+            ed.putInt(KEY_PENDING_SYNC_COUNT, 0)
+            ed.putLong(KEY_LOCAL_SWITCH_TS_MS, 0L)
         }
 
         val picksArr = hubReply.optJSONArray("watch_quick_picks")
@@ -205,13 +303,15 @@ object WatchMenuCache {
         }
         ed.apply()
 
-        WatchFaceState.syncUiFieldsFromHub(context, hubReply)
+        WatchFaceState.syncUiFieldsFromHub(context, hubReply, allowBlockOverwrite = hubIsFreshOrSynced)
 
         val changed = (theme.isNotEmpty() && theme != prevTheme) ||
-            (activeIcon.isNotEmpty() && activeIcon != prevIcon) ||
-            activeIconPath != prevIconPath ||
-            (activeTitle.isNotEmpty() && activeTitle != prevTitle) ||
-            (activeColor.isNotEmpty() && activeColor != prevColor)
+            (hubIsFreshOrSynced && (
+                (activeIcon.isNotEmpty() && activeIcon != prevIcon) ||
+                    activeIconPath != prevIconPath ||
+                    (activeTitle.isNotEmpty() && activeTitle != prevTitle) ||
+                    (activeColor.isNotEmpty() && activeColor != prevColor)
+                ))
         if (changed) {
             WatchFaceState.requestAllComplicationUpdates(context.applicationContext)
         }
@@ -236,12 +336,12 @@ object WatchMenuCache {
                 val arr = JSONArray(rawArr)
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val name = obj.optString("name", "").trim()
+                    val name = cleanJsonStr(obj, "name")
                     if (name.isEmpty()) continue
-                    val label = obj.optString("label", name).trim().ifEmpty { name }
-                    val color = obj.optString("color_hex", "#6c63ff").trim().ifEmpty { "#6c63ff" }
-                    val icon = WatchMaterialIcons.resolveName(obj.optString("icon", ""), name)
-                    val iconPath = obj.optString("icon_path", "").trim()
+                    val label = cleanJsonStr(obj, "label").ifEmpty { name }
+                    val color = cleanJsonStr(obj, "color_hex").ifEmpty { "#6c63ff" }
+                    val icon = WatchMaterialIcons.resolveName(cleanJsonStr(obj, "icon"), name)
+                    val iconPath = cleanJsonStr(obj, "icon_path")
                     val count = obj.optInt("count", 0)
                     picks.add(WatchQuickPick(name, label, color, icon, iconPath, count))
                 }
@@ -255,7 +355,10 @@ object WatchMenuCache {
             activeColorHex = activeColor,
             activeIcon = activeIcon,
             activeIconPath = activeIconPath,
-            quickPicks = if (picks.isNotEmpty()) picks else defaultQuickPicks
+            quickPicks = if (picks.isNotEmpty()) picks else defaultQuickPicks,
+            activeStartMs = prefs.getLong(KEY_ACTIVE_START_MS, 0L),
+            localSwitchTsMs = prefs.getLong(KEY_LOCAL_SWITCH_TS_MS, 0L),
+            pendingSyncCount = prefs.getInt(KEY_PENDING_SYNC_COUNT, 0)
         )
     }
 }

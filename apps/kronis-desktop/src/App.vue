@@ -41,12 +41,12 @@
             <span class="badge" :class="pendingAlert.is_this_device_priority ? 'badge-accent' : ''">
               {{
                 pendingAlert.is_this_device_priority
-                  ? 'PRIORITY DEVICE'
-                  : `PRIORITY: ${pendingAlert.priority_device_name || 'OTHER DEVICE'}`
+                  ? 'SUGGESTION'
+                  : `ON ${(pendingAlert.priority_device_name || 'MESH').toUpperCase()}`
               }}
             </span>
             <strong>
-              Switch {{ pendingAlert.from_label || 'idle' }} → {{ pendingAlert.title }}?
+              Switch {{ pendingAlert.from_label || 'current' }} → {{ pendingAlert.title }}?
             </strong>
             <span class="mono alert-conf">
               {{ Math.round(pendingAlert.confidence * 100) }}%
@@ -67,7 +67,7 @@
               :disabled="alertBusy"
               @click="resolvePendingAlert(false)"
             >
-              Wrong label
+              Not this
             </button>
             <button
               type="button"
@@ -83,6 +83,19 @@
         <main class="main-scroll">
           <router-view :key="refreshKey" />
         </main>
+
+        <nav class="mobile-bottom-nav" aria-label="Primary sections">
+          <router-link
+            v-for="item in mobileNavItems"
+            :key="item.to"
+            :to="item.to"
+            class="mob-nav-btn"
+            :class="{ active: $route.path === item.to }"
+          >
+            <component :is="item.icon" :size="18" />
+            <span>{{ item.label }}</span>
+          </router-link>
+        </nav>
       </div>
 
       <theme-selector-modal
@@ -130,6 +143,12 @@ import ThemeSelectorModal from './components/modals/ThemeSelectorModal.vue';
 import SettingsModal from './components/modals/SettingsModal.vue';
 import AccountModal from './components/modals/AccountModal.vue';
 import AppLockOverlay from './components/security/AppLockOverlay.vue';
+import ClockOutlineIcon from 'vue-material-design-icons/ClockOutline.vue';
+import HistoryIcon from 'vue-material-design-icons/History.vue';
+import ChartLineIcon from 'vue-material-design-icons/ChartLine.vue';
+import HeartFlashIcon from 'vue-material-design-icons/HeartFlash.vue';
+import GraphOutlineIcon from 'vue-material-design-icons/GraphOutline.vue';
+import AccessPointNetworkIcon from 'vue-material-design-icons/AccessPointNetwork.vue';
 import {
   AppSettingsDto,
   AuthStateDto,
@@ -156,9 +175,23 @@ export default defineComponent({
     SettingsModal,
     AccountModal,
     AppLockOverlay,
+    ClockOutlineIcon,
+    HistoryIcon,
+    ChartLineIcon,
+    HeartFlashIcon,
+    GraphOutlineIcon,
+    AccessPointNetworkIcon,
   },
   data() {
     return {
+      mobileNavItems: [
+        { to: '/', label: 'Now', icon: 'ClockOutlineIcon' },
+        { to: '/history', label: 'History', icon: 'HistoryIcon' },
+        { to: '/analysis', label: 'Trends', icon: 'ChartLineIcon' },
+        { to: '/fitness', label: 'Health', icon: 'HeartFlashIcon' },
+        { to: '/graph', label: 'Graph', icon: 'GraphOutlineIcon' },
+        { to: '/mesh', label: 'Mesh', icon: 'AccessPointNetworkIcon' },
+      ],
       asideOpen: false,
       currentModal: null as null | 'theme' | 'settings' | 'account',
       settingsSection: 'general' as 'general' | 'security',
@@ -361,7 +394,7 @@ export default defineComponent({
 .shell {
   display: flex;
   width: 100vw;
-  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   background: var(--bg);
 }
@@ -369,10 +402,49 @@ export default defineComponent({
 .workspace {
   flex: 1;
   min-width: 0;
-  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.mobile-bottom-nav {
+  display: none;
+}
+
+@media (max-width: 780px) {
+  .mobile-bottom-nav {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-around;
+    flex-shrink: 0;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    padding: 0.25rem 0.25rem calc(0.25rem + env(safe-area-inset-bottom));
+    z-index: 38;
+  }
+
+  .mob-nav-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 0.35rem 0.15rem;
+    border-radius: 8px;
+    text-decoration: none;
+    color: var(--text-2);
+    font-size: 9.5px;
+    letter-spacing: 0.02em;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .mob-nav-btn.active {
+    color: var(--accent-text);
+    background: var(--accent-dim);
+  }
 }
 
 .main-scroll {

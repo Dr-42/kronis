@@ -236,11 +236,12 @@
       </div>
 
       <div class="card">
-        <div class="section-label">Watch Telemetry Hub (:11210)</div>
+        <div class="section-label">Watch Telemetry &amp; Zero-Config Companion Bridge (:11210)</div>
         <p class="hub-desc">
-          4-byte BE length-framed TCP ingestion endpoint for OnePlus Watch 2R
-          (<code>OPWWE234</code>) schema-2 events. Raw 50 Hz IMU samples stay in JSONL logs and
-          never enter <code>cr-sqlite</code>.
+          Watch (<code>OPWWE234</code>) switches offline-first with optimistic watchface updates and
+          auto-routes via Bluetooth Companion RFCOMM to Phone (works outdoors without Wi-Fi), Android
+          NSD (<code>_kronis-hub._tcp.</code>), or cached LAN mesh hubs. Raw 50 Hz IMU samples stay in
+          local JSONL buffers and never bloat <code>cr-sqlite</code>.
         </p>
         <div class="row-input">
           <input
@@ -524,7 +525,8 @@ export default defineComponent({
 
 <style scoped>
 .mesh-view {
-  padding: 1.25rem 1.5rem 2rem;
+  padding: clamp(0.85rem, 2.2vw, 1.45rem);
+  padding-bottom: 2rem;
   width: 100%;
   display: flex;
   flex-direction: column;

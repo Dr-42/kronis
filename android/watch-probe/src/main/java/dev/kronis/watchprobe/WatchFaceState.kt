@@ -167,14 +167,19 @@ object WatchFaceState {
         lastHubPullAttemptMs = now
         syncExecutor.execute {
             val snap = try {
+                HubSender.init(appCtx)
                 val cfg = HubConfig.load(appCtx)
                 val ping = JSONObject().apply {
                     put("ts_ms", System.currentTimeMillis())
                     put("kind", "watchface_ping")
                     put("value", 1.0)
                 }
-                val ack = HubSender.sendEventsWithAck(cfg, listOf(ping))
+                val ack = HubSender.sendEventsWithAck(cfg, listOf(ping), appCtx)
                 if (ack.ok && ack.alertJson != null) {
+                    WatchMenuCache.updateFromHubReply(appCtx, ack.alertJson)
+                    val ui = WatchMenuCache.read(appCtx)
+                    val allowBlock = ui.localSwitchTsMs == 0L ||
+                        ack.alertJson.optLong("active_start_ms", 0L) >= ui.localSwitchTsMs
                     updateFromCollector(
                         context = appCtx,
                         hrBpm = null,
@@ -189,7 +194,8 @@ object WatchFaceState {
                         },
                         syncOk = true,
                         hubReply = ack.alertJson,
-                        broadcastComplications = false
+                        broadcastComplications = false,
+                        allowBlockOverwrite = allowBlock
                     )
                     load(appCtx)
                 } else {
@@ -202,6 +208,68 @@ object WatchFaceState {
         }
     }
 
+    fun applyOptimisticBlock(
+        context: Context,
+        title: String,
+        colorHex: String,
+        icon: String,
+        iconPath: String,
+        startMs: Long
+    ) {
+        val appCtx = context.applicationContext
+        val current = load(appCtx)
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = startMs }
+        val nowFrac = ((cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 +
+            cal.get(java.util.Calendar.MINUTE)) / 1440f).coerceIn(0f, 1f)
+        val updatedSpans = JSONArray()
+        for (sp in current.arcSpans) {
+            val endVal = if (sp.isActive && !sp.isPast && nowFrac > sp.startFrac) nowFrac else sp.endFrac
+            updatedSpans.put(JSONObject().apply {
+                put("s", sp.startFrac.toDouble())
+                put("e", endVal.toDouble())
+                put("c", sp.colorHex)
+                put("active", false)
+                put("past", sp.isPast)
+            })
+        }
+        updatedSpans.put(JSONObject().apply {
+            put("s", nowFrac.toDouble())
+            put("e", maxOf(nowFrac + 0.008f, nowFrac).coerceAtMost(1f).toDouble())
+            put("c", colorHex)
+            put("active", true)
+            put("past", false)
+        })
+
+        val nextJson = JSONObject().apply {
+            put("active_title", title)
+            put("active_color", colorHex)
+            put("active_icon", icon)
+            put("active_icon_path", iconPath)
+            put("active_start_ms", startMs)
+            put("daily_steps", current.dailySteps)
+            put("daily_kcal", current.dailyKcal)
+            put("hr_bpm", current.hrBpm)
+            put("battery_pct", current.batteryPct)
+            put("gps_mode", current.gpsMode)
+            put("static_zone", current.staticZone)
+            put("pending_alert_title", "")
+            put("sync_ok", false)
+            put("sunrise_frac", current.sunriseFrac.toDouble())
+            put("sunset_frac", current.sunsetFrac.toDouble())
+            put("arc_spans", updatedSpans)
+            put("theme_id", current.themeId)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+
+        appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_JSON, nextJson.toString())
+            .apply()
+        lastPushedStateKey = ""
+        lastComplicationPushMs = 0L
+        requestAllComplicationUpdates(appCtx)
+    }
+
     fun updateFromCollector(
         context: Context,
         hrBpm: Double?,
@@ -210,17 +278,30 @@ object WatchFaceState {
         gpsMode: String,
         syncOk: Boolean,
         hubReply: JSONObject?,
-        broadcastComplications: Boolean = true
+        broadcastComplications: Boolean = true,
+        allowBlockOverwrite: Boolean = true
     ) {
         val current = load(context)
         val arr = hubReply?.optJSONArray("arc_summary")
         val nextJson = JSONObject().apply {
-            val activeTitle = hubReply?.optString("active_title", "")?.ifEmpty { current.activeTitle }
-                ?: current.activeTitle
-            val activeColor = hubReply?.optString("active_color", "")?.ifEmpty { current.activeColorHex }
-                ?: current.activeColorHex
-            val activeStart = hubReply?.optLong("active_start_ms", current.activeStartMs)
-                ?: current.activeStartMs
+            val activeTitle = if (allowBlockOverwrite) {
+                hubReply?.optString("active_title", "")?.ifEmpty { current.activeTitle }
+                    ?: current.activeTitle
+            } else {
+                current.activeTitle
+            }
+            val activeColor = if (allowBlockOverwrite) {
+                hubReply?.optString("active_color", "")?.ifEmpty { current.activeColorHex }
+                    ?: current.activeColorHex
+            } else {
+                current.activeColorHex
+            }
+            val activeStart = if (allowBlockOverwrite) {
+                hubReply?.optLong("active_start_ms", current.activeStartMs)
+                    ?: current.activeStartMs
+            } else {
+                current.activeStartMs
+            }
 
             val hubSteps = hubReply?.optLong("daily_steps", -1L) ?: -1L
             val nextSteps = if (hubSteps >= 0L) hubSteps else (current.dailySteps + localStepsDelta)
@@ -256,7 +337,7 @@ object WatchFaceState {
             put("sunrise_frac", if (sr in 0.0..1.0) sr else current.sunriseFrac.toDouble())
             put("sunset_frac", if (ss in 0.0..1.0) ss else current.sunsetFrac.toDouble())
 
-            if (arr != null && arr.length() > 0) {
+            if (allowBlockOverwrite && arr != null && arr.length() > 0) {
                 put("arc_spans", arr)
             } else {
                 val kept = JSONArray()
@@ -275,8 +356,13 @@ object WatchFaceState {
             val nextThemeId = themeFromHub.ifEmpty {
                 WatchMenuCache.read(context).themeId.ifEmpty { current.themeId }
             }
-            val iconFromHub = hubReply?.optString("active_icon", "")?.trim()?.lowercase().orEmpty()
-            val iconPathFromHub = hubReply?.optString("active_icon_path", "")?.trim().orEmpty()
+        val activeIconPath = if (hubReply == null || hubReply.isNull("active_icon_path")) "" else {
+            hubReply.optString("active_icon_path", "").trim().let { if (it == "null") "" else it }
+        }
+        val iconFromHub = if (allowBlockOverwrite) {
+            hubReply?.takeIf { !it.isNull("active_icon") }?.optString("active_icon", "")?.trim()?.lowercase().orEmpty()
+        } else ""
+        val iconPathFromHub = if (allowBlockOverwrite) activeIconPath else ""
             val nextIcon = WatchMaterialIcons.resolveName(
                 iconFromHub.ifEmpty { WatchMenuCache.read(context).activeIcon.ifEmpty { current.activeIcon } },
                 activeTitle
@@ -343,7 +429,11 @@ object WatchFaceState {
      * from any hub reply received by MainActivity or CollectorService into WatchFaceState so
      * watchface complications stay synchronized with the watch app without waiting for a log flush.
      */
-    fun syncUiFieldsFromHub(context: Context, hubReply: JSONObject?) {
+    fun syncUiFieldsFromHub(
+        context: Context,
+        hubReply: JSONObject?,
+        allowBlockOverwrite: Boolean = true
+    ) {
         if (hubReply == null) return
         val current = load(context)
         updateFromCollector(
@@ -354,7 +444,8 @@ object WatchFaceState {
             gpsMode = current.gpsMode,
             syncOk = true,
             hubReply = hubReply,
-            broadcastComplications = true
+            broadcastComplications = true,
+            allowBlockOverwrite = allowBlockOverwrite
         )
     }
 

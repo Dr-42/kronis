@@ -38,6 +38,9 @@
         :activityTypes="activityTypes"
         :windowStartMs="startMs"
         :windowEndMs="endMs"
+        :highlightedType="highlightedType"
+        @selectType="highlightedType = $event"
+        @inspectBlock="openAdjustForBlock"
       />
     </div>
 
@@ -48,6 +51,7 @@
       <time-cards
         :blocks="blocks"
         :activityTypes="activityTypes"
+        :highlightedType="highlightedType"
         @splitBlock="openSplitModal"
         @adjustBlock="openAdjustModal"
       />
@@ -108,6 +112,7 @@ export default defineComponent({
       endLocal: toDatetimeLocalValue(end).slice(0, 16),
       blocks: [] as TimeBlockRecord[],
       activityTypes: [] as ActivityTypeDto[],
+      highlightedType: null as string | null,
       errorText: '',
       activeModal: null as null | 'split' | 'adjust',
       selectedBlock: null as TimeBlockRecord | null,
@@ -173,6 +178,14 @@ export default defineComponent({
       this.postBlock = payload.post;
       this.activeModal = 'adjust';
     },
+    openAdjustForBlock(block: TimeBlockRecord) {
+      const sorted = [...this.blocks].sort((a, b) => a.payload.start_ms - b.payload.start_ms);
+      const idx = sorted.findIndex((b) => b.id === block.id);
+      this.selectedBlock = block;
+      this.preBlock = idx > 0 ? sorted[idx - 1] : null;
+      this.postBlock = idx >= 0 && idx + 1 < sorted.length ? sorted[idx + 1] : null;
+      this.activeModal = 'adjust';
+    },
     async handleSplit(payload: {
       nodeId: string;
       splitMs: number;
@@ -214,7 +227,8 @@ export default defineComponent({
 
 <style scoped>
 .history-view {
-  padding: 1.25rem 1.5rem 2rem;
+  padding: clamp(0.85rem, 2.2vw, 1.45rem);
+  padding-bottom: 2rem;
   width: 100%;
   display: flex;
   flex-direction: column;

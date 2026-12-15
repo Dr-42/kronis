@@ -37,13 +37,17 @@ class MainActivity : Activity() {
     private lateinit var menuHeaderView: TextView
     private lateinit var menuContainer: LinearLayout
     private lateinit var wrongLabelBtn: Button
+    private lateinit var syncNowBtn: Button
     private lateinit var feedbackView: TextView
     private lateinit var drawerToggleBtn: Button
     private lateinit var drawerContainer: LinearLayout
+    private lateinit var discoverySummaryView: TextView
     private lateinit var collectorStartBtn: Button
     private lateinit var collectorStopBtn: Button
     private lateinit var collectorDumpBtn: Button
     private lateinit var probeBtn: Button
+    private lateinit var manualHubToggleBtn: Button
+    private lateinit var manualHubBox: LinearLayout
     private lateinit var hubHeaderView: TextView
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
@@ -51,6 +55,7 @@ class MainActivity : Activity() {
 
     private var wheelIndex: Int = 0
     private var drawerExpanded: Boolean = false
+    private var manualHubExpanded: Boolean = false
     private var uiSnapshot: WatchUiSnapshot = WatchUiSnapshot(
         menuMode = "grid",
         themeId = "void",
@@ -65,13 +70,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        HubSender.init(this)
+        HubDiscovery.startNsdDiscovery(this)
+
         val config = HubConfig.load(this)
         uiSnapshot = WatchMenuCache.read(this)
         val dm = resources.displayMetrics
         val isRound = resources.configuration.isScreenRound
-        val sidePad = if (isRound) (dm.widthPixels * 0.085f).roundToInt() else dp(12f)
-        val topPad = if (isRound) (dm.heightPixels * 0.115f).roundToInt() else dp(14f)
-        val bottomPad = if (isRound) (dm.heightPixels * 0.16f).roundToInt() else dp(24f)
+        val sidePad = if (isRound) (dm.widthPixels * 0.09f).roundToInt() else dp(12f)
+        val topPad = if (isRound) (dm.heightPixels * 0.12f).roundToInt() else dp(14f)
+        val bottomPad = if (isRound) (dm.heightPixels * 0.17f).roundToInt() else dp(24f)
 
         scrollView = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -85,7 +93,7 @@ class MainActivity : Activity() {
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         }
 
-        // Top compact brand + collector row
+        // Top glanceable bar: brand + live transport/queue pill
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -102,18 +110,20 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         statusView = TextView(this).apply {
-            textSize = 10f
+            textSize = 9.5f
             typeface = Typeface.MONOSPACE
             gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         topBar.addView(brandView)
         topBar.addView(statusView)
         rootLayout.addView(topBar)
 
-        // Hero card: current active block + synced mode/theme badge
+        // Hero Card: Current block, elapsed duration, sync route
         heroCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+            setPadding(dp(11f), dp(9f), dp(11f), dp(9f))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -125,12 +135,12 @@ class MainActivity : Activity() {
         }
         activeIconView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f)).apply {
-                setMargins(0, 0, dp(7f), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply {
+                setMargins(0, 0, dp(8f), 0)
             }
         }
         activeTitleView = TextView(this).apply {
-            textSize = 13.5f
+            textSize = 14f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
@@ -151,31 +161,38 @@ class MainActivity : Activity() {
         heroCard.addView(metaBadgeView)
         rootLayout.addView(heroCard)
 
-        // 1-Tap Switch Header + Feedback line
-        menuHeaderView = TextView(this).apply {
+        // Feedback line & Quick Switch section
+        feedbackView = TextView(this).apply {
+            text = ""
             textSize = 10f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, dp(5f)) }
+        }
+        rootLayout.addView(feedbackView)
+
+        syncNowBtn = makeStyledButton("Sync Pending Switches Now") {
+            syncPendingNow()
+        }
+        syncNowBtn.visibility = View.GONE
+        rootLayout.addView(syncNowBtn)
+
+        menuHeaderView = TextView(this).apply {
+            textSize = 9.5f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(2f), 0, dp(4f)) }
+            ).apply { setMargins(0, dp(2f), 0, dp(5f)) }
         }
         rootLayout.addView(menuHeaderView)
 
-        feedbackView = TextView(this).apply {
-            text = ""
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, dp(4f)) }
-        }
-        rootLayout.addView(feedbackView)
-
-        // Dynamic 1-Tap Quick-Switch Container (grid | wheel | list)
+        // Tactile 1-Tap Quick-Switch Container (grid | wheel | list)
         menuContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -185,16 +202,16 @@ class MainActivity : Activity() {
         }
         rootLayout.addView(menuContainer)
 
-        wrongLabelBtn = makeStyledButton("Wrong label (AI feedback)") {
-            sendQuickSwitch("Wrong label", "Wrong label", true)
+        wrongLabelBtn = makeStyledButton("Not this (AI feedback)") {
+            sendQuickSwitch("Wrong label", "Wrong label", true, "#ef4444", "close-circle", "")
         }
         rootLayout.addView(wrongLabelBtn)
 
-        // Collapsible Secondary Tools & Hub Config
-        drawerToggleBtn = makeStyledButton("Collector & Hub ▾") {
+        // Collapsible Diagnostics & Hub (zero manual IP typing needed in normal operation)
+        drawerToggleBtn = makeStyledButton("Watch & Connection ▾") {
             drawerExpanded = !drawerExpanded
             drawerContainer.visibility = if (drawerExpanded) View.VISIBLE else View.GONE
-            drawerToggleBtn.text = if (drawerExpanded) "Collector & Hub ▴" else "Collector & Hub ▾"
+            drawerToggleBtn.text = if (drawerExpanded) "Watch & Connection ▴" else "Watch & Connection ▾"
         }
         (drawerToggleBtn.layoutParams as? LinearLayout.LayoutParams)?.setMargins(0, dp(10f), 0, dp(4f))
         rootLayout.addView(drawerToggleBtn)
@@ -208,58 +225,79 @@ class MainActivity : Activity() {
             )
         }
 
-        collectorStartBtn = makeStyledButton("Start Collector") {
-            ensurePermissionsAndStart()
+        discoverySummaryView = TextView(this).apply {
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(4f), dp(4f), dp(4f), dp(6f))
         }
-        collectorStopBtn = makeStyledButton("Stop Collector") {
+
+        collectorDumpBtn = makeStyledButton("Flush & Sync Now") {
+            syncPendingNow()
+        }
+        collectorStartBtn = makeStyledButton("Start Passive Collector") {
+            ensurePermissionsAndStart(saveConfig = false)
+        }
+        collectorStopBtn = makeStyledButton("Pause Collector") {
             val stopIntent = Intent(this, CollectorService::class.java).apply {
                 action = CollectorService.ACTION_STOP
             }
             startService(stopIntent)
             refreshCollectorStatus(false)
         }
-        collectorDumpBtn = makeStyledButton("Dump & Reset Log") {
-            val dumpIntent = Intent(this, CollectorService::class.java).apply {
-                action = CollectorService.ACTION_DUMP_NOW
-            }
-            startService(dumpIntent)
-            showFeedback("Dumping log to hub...", isOk = true)
-            rootLayout.postDelayed({ syncFromCacheAndRefresh(CollectorService.isRunning) }, 1_200L)
-        }
         probeBtn = makeStyledButton("Sensor Probe (43)") {
             startActivity(Intent(this, ProbeActivity::class.java))
         }
 
+        manualHubToggleBtn = makeStyledButton("Advanced Manual Hub IP ▾") {
+            manualHubExpanded = !manualHubExpanded
+            manualHubBox.visibility = if (manualHubExpanded) View.VISIBLE else View.GONE
+            manualHubToggleBtn.text =
+                if (manualHubExpanded) "Advanced Manual Hub IP ▴" else "Advanced Manual Hub IP ▾"
+        }
+
+        manualHubBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         hubHeaderView = TextView(this).apply {
-            text = "TELEMETRY HUB (:11210)"
-            textSize = 10f
+            text = "FALLBACK LAN HOST (:11210)"
+            textSize = 9.5f
             typeface = Typeface.MONOSPACE
-            setPadding(0, dp(8f), 0, dp(4f))
+            setPadding(0, dp(6f), 0, dp(4f))
         }
         hostInput = EditText(this).apply {
             setText(config.host)
-            hint = "Hub IP"
+            hint = "Auto-discovered (or LAN IP)"
             typeface = Typeface.MONOSPACE
-            textSize = 12f
+            textSize = 11.5f
         }
         portInput = EditText(this).apply {
             setText(config.port.toString())
             hint = "Port"
             typeface = Typeface.MONOSPACE
-            textSize = 12f
+            textSize = 11.5f
         }
-        saveHubBtn = makeStyledButton("Save Hub") {
+        saveHubBtn = makeStyledButton("Save Fallback Host") {
             saveHubConfig()
         }
 
+        manualHubBox.addView(hubHeaderView)
+        manualHubBox.addView(hostInput)
+        manualHubBox.addView(portInput)
+        manualHubBox.addView(saveHubBtn)
+
+        drawerContainer.addView(discoverySummaryView)
+        drawerContainer.addView(collectorDumpBtn)
         drawerContainer.addView(collectorStartBtn)
         drawerContainer.addView(collectorStopBtn)
-        drawerContainer.addView(collectorDumpBtn)
         drawerContainer.addView(probeBtn)
-        drawerContainer.addView(hubHeaderView)
-        drawerContainer.addView(hostInput)
-        drawerContainer.addView(portInput)
-        drawerContainer.addView(saveHubBtn)
+        drawerContainer.addView(manualHubToggleBtn)
+        drawerContainer.addView(manualHubBox)
         rootLayout.addView(drawerContainer)
 
         scrollView.addView(rootLayout)
@@ -267,6 +305,7 @@ class MainActivity : Activity() {
         rootLayout.requestFocus()
         scrollView.post { scrollView.scrollTo(0, 0) }
 
+        requestBluetoothAndCorePermissionsOnFirstLaunch()
         renderAll(CollectorService.isRunning)
         handleLaunchIntent(intent)
         if (!CollectorService.isRunning &&
@@ -286,6 +325,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        HubDiscovery.startNsdDiscovery(this)
         syncFromCacheAndRefresh(CollectorService.isRunning)
         pingHubForLatestUi()
     }
@@ -314,7 +354,28 @@ class MainActivity : Activity() {
             return
         }
         if (extras.getBoolean("autostart", false)) {
-            ensurePermissionsAndStart()
+            ensurePermissionsAndStart(saveConfig = !extraHost.isNullOrEmpty())
+        }
+    }
+
+    private fun requestBluetoothAndCorePermissionsOnFirstLaunch() {
+        val needed = mutableListOf(
+            Manifest.permission.BODY_SENSORS,
+            Manifest.permission.ACTIVITY_RECOGNITION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = needed.filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), 1002)
         }
     }
 
@@ -329,12 +390,30 @@ class MainActivity : Activity() {
     private fun pingHubForLatestUi() {
         val cfg = HubConfig.load(this)
         ioExecutor.execute {
+            val buf = TelemetryLogBuffer(this)
+            val batch = buf.readHeadBatch(500)
+            if (batch.events.isNotEmpty()) {
+                val ack = HubSender.sendEventsWithAck(cfg, batch.events, this)
+                if (ack.ok) {
+                    buf.consumeHeadLines(batch.linesRead)
+                    if (ack.alertJson != null) {
+                        WatchMenuCache.updateFromHubReply(this, ack.alertJson)
+                    } else {
+                        WatchMenuCache.clearPendingSync(this)
+                    }
+                    runOnUiThread {
+                        syncFromCacheAndRefresh(CollectorService.isRunning)
+                    }
+                    return@execute
+                }
+            }
+
             val ping = JSONObject().apply {
                 put("ts_ms", System.currentTimeMillis())
                 put("kind", "watch_app_open")
                 put("value", 1.0)
             }
-            val ack = HubSender.sendEventsWithAck(cfg, listOf(ping))
+            val ack = HubSender.sendEventsWithAck(cfg, listOf(ping), this)
             if (ack.ok && ack.alertJson != null) {
                 WatchMenuCache.updateFromHubReply(this, ack.alertJson)
                 runOnUiThread {
@@ -344,6 +423,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun syncPendingNow() {
+        showFeedback("Syncing via Phone/LAN...", isOk = true)
+        val dumpIntent = Intent(this, CollectorService::class.java).apply {
+            action = CollectorService.ACTION_DUMP_NOW
+        }
+        if (CollectorService.isRunning) {
+            startService(dumpIntent)
+        }
+        pingHubForLatestUi()
+        rootLayout.postDelayed({
+            syncFromCacheAndRefresh(CollectorService.isRunning)
+            val snap = WatchMenuCache.read(this)
+            if (snap.pendingSyncCount == 0) {
+                showFeedback("Synced · ${HubDiscovery.lastRouteLabel(this)}", isOk = true)
+            } else {
+                showFeedback("Saved offline · waiting for Phone/Wi-Fi", isOk = true)
+            }
+        }, 1_100L)
+    }
+
     private fun renderAll(running: Boolean) {
         val pal = WatchMenuCache.paletteFor(uiSnapshot.themeId)
 
@@ -351,35 +450,44 @@ class MainActivity : Activity() {
         rootLayout.setBackgroundColor(pal.bg)
         brandView.setTextColor(pal.accentText)
 
+        val activeBorderColor = WatchMenuCache.legibleIconColor(
+            WatchMenuCache.safeColor(uiSnapshot.activeColorHex, pal.accent),
+            pal.isLight
+        )
         heroCard.background = WatchMenuCache.roundedCard(
             fillColor = pal.surface,
-            strokeColor = pal.border2,
-            strokeWidthPx = dp(1f),
-            radiusPx = dp(10f).toFloat()
+            strokeColor = activeBorderColor,
+            strokeWidthPx = dp(1.5f),
+            radiusPx = dp(12f).toFloat()
         )
-        val dotColor = WatchMenuCache.safeColor(uiSnapshot.activeColorHex, pal.accent)
         activeIconView.setImageBitmap(
             WatchMaterialIcons.renderBitmap(
                 icon = uiSnapshot.activeIcon,
                 fallbackNameOrTitle = uiSnapshot.activeTitle,
-                sizePx = dp(18f),
-                color = dotColor,
+                sizePx = dp(20f),
+                color = activeBorderColor,
                 overridePath = uiSnapshot.activeIconPath
             )
         )
         activeTitleView.text = uiSnapshot.activeTitle
         activeTitleView.setTextColor(pal.text)
 
-        val modeLabel = when (uiSnapshot.menuMode) {
-            "wheel" -> "WHEEL"
-            "list" -> "LIST"
-            else -> "GRID"
+        val elapsedStr = formatElapsed(uiSnapshot.activeStartMs)
+        val routeLabel = HubDiscovery.lastRouteLabel(this)
+        metaBadgeView.text = when {
+            uiSnapshot.pendingSyncCount > 0 ->
+                "${elapsedStr}offline · ${uiSnapshot.pendingSyncCount} queued"
+            routeLabel.isNotEmpty() ->
+                "${elapsedStr}$routeLabel"
+            else -> "${elapsedStr}tap below to switch"
         }
-        metaBadgeView.text = "mode: $modeLabel · theme: ${pal.id} · freq-sorted"
-        metaBadgeView.setTextColor(pal.text2)
+        metaBadgeView.setTextColor(if (uiSnapshot.pendingSyncCount > 0) pal.accentText else pal.text2)
 
-        menuHeaderView.text = "1-TAP SWITCH · ${uiSnapshot.quickPicks.size} TOP"
-        menuHeaderView.setTextColor(pal.accentText)
+        syncNowBtn.visibility = if (uiSnapshot.pendingSyncCount > 0) View.VISIBLE else View.GONE
+        styleActionButton(syncNowBtn, pal.accentDim, pal.accent, pal.accentText)
+
+        menuHeaderView.text = "QUICK SWITCH"
+        menuHeaderView.setTextColor(pal.text2)
 
         refreshCollectorStatus(running)
         renderQuickMenu(pal)
@@ -388,23 +496,28 @@ class MainActivity : Activity() {
             fillColor = pal.redDim,
             strokeColor = pal.red,
             strokeWidthPx = dp(1f),
-            radiusPx = dp(8f).toFloat()
+            radiusPx = dp(10f).toFloat()
         )
         wrongLabelBtn.setTextColor(pal.red)
-        (wrongLabelBtn.layoutParams as? LinearLayout.LayoutParams)?.setMargins(0, dp(6f), 0, dp(2f))
+        (wrongLabelBtn.layoutParams as? LinearLayout.LayoutParams)?.setMargins(0, dp(8f), 0, dp(2f))
 
         drawerToggleBtn.background = WatchMenuCache.roundedCard(
             fillColor = pal.surface,
             strokeColor = pal.border,
             strokeWidthPx = dp(1f),
-            radiusPx = dp(8f).toFloat()
+            radiusPx = dp(10f).toFloat()
         )
         drawerToggleBtn.setTextColor(pal.text2)
 
-        styleActionButton(collectorStartBtn, pal.accentDim, pal.accent, pal.accentText)
-        styleActionButton(collectorStopBtn, pal.surface2, pal.border2, pal.text2)
-        styleActionButton(collectorDumpBtn, pal.surface2, pal.border2, pal.text)
+        discoverySummaryView.text =
+            "${HubDiscovery.describeAutoSummary(this, HubConfig.load(this))}\nLast route: $routeLabel"
+        discoverySummaryView.setTextColor(pal.text2)
+
+        styleActionButton(collectorDumpBtn, pal.accentDim, pal.accent, pal.accentText)
+        styleActionButton(collectorStartBtn, pal.surface2, pal.border2, pal.text)
+        styleActionButton(collectorStopBtn, pal.surface2, pal.border, pal.text2)
         styleActionButton(probeBtn, pal.surface2, pal.border, pal.text2)
+        styleActionButton(manualHubToggleBtn, pal.surface, pal.border, pal.text2)
         styleActionButton(saveHubBtn, pal.surface2, pal.border2, pal.text)
 
         hubHeaderView.setTextColor(pal.text2)
@@ -414,8 +527,18 @@ class MainActivity : Activity() {
         portInput.setHintTextColor(pal.text2)
     }
 
+    private fun formatElapsed(startMs: Long): String {
+        if (startMs <= 0L) return ""
+        val diffMin = ((System.currentTimeMillis() - startMs) / 60_000L).coerceAtLeast(0L)
+        return when {
+            diffMin < 1L -> "just now · "
+            diffMin < 60L -> "${diffMin}m · "
+            else -> "${diffMin / 60L}h ${diffMin % 60L}m · "
+        }
+    }
+
     private fun styleActionButton(btn: Button, bg: Int, stroke: Int, fg: Int) {
-        btn.background = WatchMenuCache.roundedCard(bg, stroke, dp(1f), dp(8f).toFloat())
+        btn.background = WatchMenuCache.roundedCard(bg, stroke, dp(1f), dp(10f).toFloat())
         btn.setTextColor(fg)
     }
 
@@ -441,7 +564,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, dp(2.5f), 0, dp(2.5f)) }
+                ).apply { setMargins(0, dp(3f), 0, dp(3f)) }
             }
             for (c in 0 until cols) {
                 val item = picks.getOrNull(idx + c)
@@ -460,8 +583,8 @@ class MainActivity : Activity() {
                         1f
                     ).apply {
                         if (cols == 2) {
-                            if (c == 0) setMargins(0, 0, dp(2.5f), 0)
-                            else setMargins(dp(2.5f), 0, 0, 0)
+                            if (c == 0) setMargins(0, 0, dp(3f), 0)
+                            else setMargins(dp(3f), 0, 0, 0)
                         }
                     }
                     row.addView(tile)
@@ -477,16 +600,19 @@ class MainActivity : Activity() {
         wheelIndex = safeIdx
         val current = picks[safeIdx]
         val isActive = current.label.equals(uiSnapshot.activeTitle, ignoreCase = true)
-        val dotColor = WatchMenuCache.safeColor(current.colorHex, pal.accent)
+        val dotColor = WatchMenuCache.legibleIconColor(
+            WatchMenuCache.safeColor(current.colorHex, pal.accent),
+            pal.isLight
+        )
 
         val focusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
             background = WatchMenuCache.roundedCard(
                 fillColor = if (isActive) pal.accentDim else pal.surface2,
                 strokeColor = if (isActive) pal.accent else dotColor,
-                strokeWidthPx = dp(if (isActive) 1.5f else 1f),
+                strokeWidthPx = dp(if (isActive) 2f else 1f),
                 radiusPx = dp(12f).toFloat()
             )
             layoutParams = LinearLayout.LayoutParams(
@@ -505,18 +631,18 @@ class MainActivity : Activity() {
                 WatchMaterialIcons.renderBitmap(
                     icon = current.icon,
                     fallbackNameOrTitle = current.name,
-                    sizePx = dp(20f),
+                    sizePx = dp(22f),
                     color = dotColor,
                     overridePath = current.iconPath
                 )
             )
-            layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22f), dp(22f)).apply {
                 setMargins(0, 0, dp(7f), 0)
             }
         }
         val title = TextView(this).apply {
             text = current.label
-            textSize = 14f
+            textSize = 14.5f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(pal.text)
@@ -543,16 +669,16 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, dp(4f)) }
+            ).apply { setMargins(0, 0, 0, dp(5f)) }
         }
         val prevBtn = Button(this).apply {
             text = "‹ Prev"
-            textSize = 11f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             isAllCaps = false
             setTextColor(pal.text)
-            background = WatchMenuCache.roundedCard(pal.surface2, pal.border2, dp(1f), dp(8f).toFloat())
-            minHeight = dp(36f)
+            background = WatchMenuCache.roundedCard(pal.surface2, pal.border2, dp(1f), dp(10f).toFloat())
+            minHeight = dp(40f)
             setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 setMargins(0, 0, dp(3f), 0)
@@ -564,12 +690,12 @@ class MainActivity : Activity() {
         }
         val nextBtn = Button(this).apply {
             text = "Next ›"
-            textSize = 11f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             isAllCaps = false
             setTextColor(pal.text)
-            background = WatchMenuCache.roundedCard(pal.surface2, pal.border2, dp(1f), dp(8f).toFloat())
-            minHeight = dp(36f)
+            background = WatchMenuCache.roundedCard(pal.surface2, pal.border2, dp(1f), dp(10f).toFloat())
+            minHeight = dp(40f)
             setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 setMargins(dp(3f), 0, 0, 0)
@@ -585,20 +711,27 @@ class MainActivity : Activity() {
 
         val switchBtn = Button(this).apply {
             text = if (isActive) "Active: ${current.label}" else "Switch to ${current.label}"
-            textSize = 12f
+            textSize = 12.5f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             isAllCaps = false
             setTextColor(if (pal.isLight) Color.WHITE else pal.text)
-            background = WatchMenuCache.roundedCard(pal.accent, pal.accent, dp(1f), dp(9f).toFloat())
-            minHeight = dp(40f)
+            background = WatchMenuCache.roundedCard(pal.accent, pal.accent, dp(1f), dp(10f).toFloat())
+            minHeight = dp(44f)
             setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(2f), 0, dp(2f)) }
             setOnClickListener {
-                sendQuickSwitch(current.name, current.label, false)
+                sendQuickSwitch(
+                    current.name,
+                    current.label,
+                    false,
+                    current.colorHex,
+                    current.icon,
+                    current.iconPath
+                )
             }
         }
         menuContainer.addView(switchBtn)
@@ -610,7 +743,7 @@ class MainActivity : Activity() {
             row.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(2.5f), 0, dp(2.5f)) }
+            ).apply { setMargins(0, dp(3f), 0, dp(3f)) }
             menuContainer.addView(row)
         }
     }
@@ -622,30 +755,34 @@ class MainActivity : Activity() {
     ): LinearLayout {
         val isActive = item.label.equals(uiSnapshot.activeTitle, ignoreCase = true) ||
             item.name.equals(uiSnapshot.activeTitle, ignoreCase = true)
-        val dotColor = WatchMenuCache.safeColor(item.colorHex, pal.accent)
+        val dotColor = WatchMenuCache.legibleIconColor(
+            WatchMenuCache.safeColor(item.colorHex, pal.accent),
+            pal.isLight
+        )
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
+            minimumHeight = dp(44f)
             setPadding(
-                dp(if (compact) 7f else 10f),
-                dp(if (compact) 8f else 9f),
-                dp(if (compact) 7f else 10f),
-                dp(if (compact) 8f else 9f)
+                dp(if (compact) 8f else 11f),
+                dp(if (compact) 10f else 11f),
+                dp(if (compact) 8f else 11f),
+                dp(if (compact) 10f else 11f)
             )
             background = WatchMenuCache.roundedCard(
                 fillColor = if (isActive) pal.accentDim else pal.surface2,
-                strokeColor = if (isActive) pal.accent else pal.border,
-                strokeWidthPx = dp(if (isActive) 1.5f else 1f),
-                radiusPx = dp(8f).toFloat()
+                strokeColor = if (isActive) dotColor else pal.border,
+                strokeWidthPx = dp(if (isActive) 2f else 1f),
+                radiusPx = dp(10f).toFloat()
             )
             setOnClickListener {
-                sendQuickSwitch(item.name, item.label, false)
+                sendQuickSwitch(item.name, item.label, false, item.colorHex, item.icon, item.iconPath)
             }
 
-            val iconSz = dp(if (compact) 14f else 17f)
+            val iconSz = dp(if (compact) 16f else 18f)
             val iconView = ImageView(this@MainActivity).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setImageBitmap(
@@ -658,17 +795,17 @@ class MainActivity : Activity() {
                     )
                 )
                 layoutParams = LinearLayout.LayoutParams(iconSz, iconSz).apply {
-                    setMargins(0, 0, dp(6f), 0)
+                    setMargins(0, 0, dp(7f), 0)
                 }
             }
             addView(iconView)
 
             val label = TextView(this@MainActivity).apply {
                 text = item.label
-                textSize = if (compact) 11f else 12f
+                textSize = if (compact) 11.5f else 12.5f
                 typeface = Typeface.MONOSPACE
                 if (isActive) setTypeface(typeface, Typeface.BOLD)
-                setTextColor(if (isActive) pal.accentText else pal.text)
+                setTextColor(if (isActive) pal.text else pal.text)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -700,7 +837,7 @@ class MainActivity : Activity() {
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             isAllCaps = false
-            minHeight = dp(38f)
+            minHeight = dp(40f)
             setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             layoutParams = lp
             setOnClickListener { onClick() }
@@ -709,16 +846,21 @@ class MainActivity : Activity() {
 
     private fun refreshCollectorStatus(running: Boolean) {
         val pal = WatchMenuCache.paletteFor(uiSnapshot.themeId)
+        val pending = uiSnapshot.pendingSyncCount
         val logKb = TelemetryLogBuffer(this).sizeBytes() / 1024L
-        statusView.text = if (running) "● ${logKb}K" else "○ ${logKb}K"
-        statusView.setTextColor(if (running) pal.green else pal.text2)
+        statusView.text = when {
+            pending > 0 -> "○ ${pending}q · ${logKb}K"
+            running -> "● ${logKb}K"
+            else -> "○ paused"
+        }
+        statusView.setTextColor(if (running && pending == 0) pal.green else pal.accentText)
     }
 
     private fun showFeedback(msg: String, isOk: Boolean) {
         val pal = WatchMenuCache.paletteFor(uiSnapshot.themeId)
         feedbackView.visibility = View.VISIBLE
         feedbackView.text = msg
-        feedbackView.setTextColor(if (isOk) pal.green else pal.red)
+        feedbackView.setTextColor(if (isOk) pal.green else pal.accentText)
     }
 
     private fun saveHubConfig(): HubConfig {
@@ -729,12 +871,14 @@ class MainActivity : Activity() {
             port = parsedPort
         )
         HubConfig.save(this, updated)
-        showFeedback("Saved ${updated.host}:${updated.port}", isOk = true)
+        showFeedback("Fallback host saved: ${updated.host}:${updated.port}", isOk = true)
         return updated
     }
 
-    private fun ensurePermissionsAndStart() {
-        saveHubConfig()
+    private fun ensurePermissionsAndStart(saveConfig: Boolean = false) {
+        if (saveConfig) {
+            saveHubConfig()
+        }
         val needed = mutableListOf(
             Manifest.permission.BODY_SENSORS,
             Manifest.permission.ACTIVITY_RECOGNITION,
@@ -765,6 +909,8 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1001) {
             startCollectorService()
+        } else if (requestCode == 1002) {
+            syncFromCacheAndRefresh(CollectorService.isRunning)
         }
     }
 
@@ -776,21 +922,70 @@ class MainActivity : Activity() {
         refreshCollectorStatus(true)
     }
 
-    private fun sendQuickSwitch(canonical: String, caption: String, isNeg: Boolean) {
+    private fun sendQuickSwitch(
+        canonical: String,
+        caption: String,
+        isNeg: Boolean,
+        colorHex: String,
+        icon: String,
+        iconPath: String
+    ) {
+        val now = System.currentTimeMillis()
+        // 1. Offline-first optimistic local state + watchface update BEFORE any transport attempt.
+        if (!isNeg) {
+            WatchMenuCache.applyLocalOptimisticSwitch(
+                context = this,
+                canonical = canonical,
+                label = caption,
+                colorHex = colorHex,
+                icon = icon,
+                iconPath = iconPath,
+                switchTsMs = now
+            )
+            syncFromCacheAndRefresh(CollectorService.isRunning)
+            showFeedback("Active: $caption · syncing...", isOk = true)
+        } else {
+            showFeedback("Flagging Wrong label...", isOk = true)
+        }
+
+        // 2. Append durably to local disk ring buffer so it is NEVER lost outdoors.
+        val ev = JSONObject().apply {
+            put("ts_ms", now)
+            put("kind", "micro_label")
+            put("label", canonical)
+            put("context", "watch")
+            put("is_negative", isNeg)
+        }
+        val buf = TelemetryLogBuffer(this)
+        buf.appendEvents(listOf(ev))
+
+        // 3. Flush over best available path (Bluetooth Companion <-> Phone OR Wi-Fi/NSD LAN).
         val cfg = HubConfig.load(this)
-        showFeedback("Switching: $caption...", isOk = true)
         ioExecutor.execute {
-            val ack = HubSender.sendMicroLabelWithAck(cfg, canonical, "watch", isNeg)
-            if (ack.ok && ack.alertJson != null) {
-                WatchMenuCache.updateFromHubReply(this, ack.alertJson)
+            val batch = buf.readHeadBatch(500)
+            val toSend = if (batch.events.isNotEmpty()) batch.events else listOf(ev)
+            val ack = HubSender.sendEventsWithAck(cfg, toSend, this)
+            if (ack.ok) {
+                if (batch.linesRead > 0) {
+                    buf.consumeHeadLines(batch.linesRead)
+                }
+                if (ack.alertJson != null) {
+                    WatchMenuCache.updateFromHubReply(this, ack.alertJson)
+                } else {
+                    WatchMenuCache.clearPendingSync(this)
+                }
             }
             runOnUiThread {
                 if (ack.ok) {
-                    showFeedback(if (isNeg) "Logged: Wrong label" else "Active: $caption", isOk = true)
-                    syncFromCacheAndRefresh(CollectorService.isRunning)
+                    val route = if (ack.routeLabel.isNotEmpty()) " (${ack.routeLabel})" else ""
+                    showFeedback(
+                        if (isNeg) "Feedback synced$route" else "Active: $caption$route",
+                        isOk = true
+                    )
                 } else {
-                    showFeedback("Send failed ($caption)", isOk = false)
+                    showFeedback("Saved locally · queued for Phone/Wi-Fi", isOk = true)
                 }
+                syncFromCacheAndRefresh(CollectorService.isRunning)
             }
         }
     }

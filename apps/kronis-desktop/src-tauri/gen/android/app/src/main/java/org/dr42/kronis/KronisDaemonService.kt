@@ -73,6 +73,7 @@ class KronisDaemonService : Service() {
     )
 
     private val scheduler = Executors.newScheduledThreadPool(2)
+    private var btBridge: KronisBluetoothHubBridge? = null
     private var widgetRefreshFuture: ScheduledFuture<*>? = null
     private var healthConnectFuture: ScheduledFuture<*>? = null
     private var locationManager: LocationManager? = null
@@ -147,6 +148,7 @@ class KronisDaemonService : Service() {
         if (!isRunning) {
             isRunning = true
             startNativeDaemon()
+            btBridge = KronisBluetoothHubBridge(applicationContext).also { it.start() }
             startWidgetAndGpsLoop()
             startHealthConnectSyncLoop()
         }
@@ -330,6 +332,8 @@ class KronisDaemonService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        btBridge?.stop()
+        btBridge = null
         stopPhoneGps()
         widgetRefreshFuture?.cancel(false)
         scheduler.shutdownNow()

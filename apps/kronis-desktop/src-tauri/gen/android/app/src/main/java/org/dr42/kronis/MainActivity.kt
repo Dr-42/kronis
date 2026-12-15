@@ -115,6 +115,9 @@ class MainActivity : TauriActivity() {
       "android.permission.ACCESS_COARSE_LOCATION",
       "android.permission.ACCESS_FINE_LOCATION"
     )
+    if (Build.VERSION.SDK_INT >= 31) {
+      perms.add("android.permission.BLUETOOTH_CONNECT")
+    }
     if (Build.VERSION.SDK_INT >= 33) {
       perms.add("android.permission.POST_NOTIFICATIONS")
     }

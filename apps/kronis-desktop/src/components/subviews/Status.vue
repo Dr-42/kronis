@@ -8,15 +8,26 @@
         </span>
         <span class="status-sub" v-else>No active TimeBlock</span>
       </div>
-      <span
-        v-if="activeBlock"
-        class="activity-chip"
-        :style="{ borderColor: activeColor, color: activeColor }"
-      >
-        <span class="chip-dot" :style="{ background: activeColor }"></span>
-        <activity-icon :name="activeIcon" :iconPath="activeIconPath" :size="13" />
-        {{ activeTypeLabel }}
-      </span>
+      <div class="status-right">
+        <span
+          v-if="activeBlock"
+          class="activity-chip"
+          :style="{ borderColor: activeColor, color: activeColor }"
+        >
+          <span class="chip-dot" :style="{ background: activeColor }"></span>
+          <activity-icon :name="activeIcon" :iconPath="activeIconPath" :size="13" />
+          {{ activeTypeLabel }}
+        </span>
+        <button
+          v-if="activeBlock"
+          type="button"
+          class="btn btn-sm quick-adj-btn"
+          @click="$emit('adjustActive')"
+          title="Adjust active block"
+        >
+          Adjust
+        </button>
+      </div>
     </div>
 
     <div class="timer-row">
@@ -68,6 +79,7 @@ export default defineComponent({
       required: true,
     },
   },
+  emits: ['adjustActive'],
   data() {
     return {
       nowMs: Date.now(),
@@ -150,6 +162,19 @@ export default defineComponent({
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+.status-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.quick-adj-btn {
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 10px;
 }
 
 .greeting {

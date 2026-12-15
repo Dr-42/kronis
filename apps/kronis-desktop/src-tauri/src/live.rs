@@ -1162,6 +1162,7 @@ impl LiveRuntime {
         }
 
         if !micro_labels_to_record.is_empty() {
+            micro_labels_to_record.sort_by_key(|item| item.4);
             let owner = self.owner.lock().await.clone();
             let space = self.space.lock().await.clone();
             let db = self.db.lock().await;
@@ -1223,7 +1224,7 @@ impl LiveRuntime {
                 if !effective_neg && !matches!(label.as_str(), "Start" | "Stop" | "Interrupted") {
                     let title = human_activity_label(&label);
                     if db
-                        .start_or_switch_timeblock(
+                        .replay_historical_switch(
                             &owner,
                             &space,
                             ts_ms,
@@ -1546,6 +1547,44 @@ impl LiveRuntime {
             None => (None, None, None, None, None),
         };
 
+        let mut known_hub_hosts: Vec<String> = Vec::new();
+        let mesh_cfg = load_mesh_config_file(&self.data_dir);
+        for peer in mesh_cfg.peers {
+            let trimmed = peer.addr.trim();
+            let without_scheme = trimmed
+                .strip_prefix("http://")
+                .or_else(|| trimmed.strip_prefix("https://"))
+                .unwrap_or(trimmed);
+            let host_part = without_scheme.split('/').next().unwrap_or("");
+            let ip_or_host = if let Some(h) = host_part.split(':').next() {
+                h.trim()
+            } else {
+                ""
+            };
+            if !ip_or_host.is_empty()
+                && ip_or_host != "127.0.0.1"
+                && ip_or_host != "localhost"
+                && ip_or_host != "0.0.0.0"
+            {
+                let candidate = format!("{ip_or_host}:11210");
+                if !known_hub_hosts.contains(&candidate) {
+                    known_hub_hosts.push(candidate);
+                }
+            }
+        }
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect("192.0.2.1:80").is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            let ip_str = local.ip().to_string();
+            if !ip_str.starts_with("127.") && !ip_str.starts_with("0.") {
+                let candidate = format!("{ip_str}:11210");
+                if !known_hub_hosts.contains(&candidate) {
+                    known_hub_hosts.push(candidate);
+                }
+            }
+        }
+
         let hint = HubGpsHint {
             workout_active,
             phone_gps_active,
@@ -1566,6 +1605,7 @@ impl LiveRuntime {
             active_theme,
             watch_menu_mode,
             watch_quick_picks,
+            known_hub_hosts,
         };
         let _ = write_hub_hint(&self.data_dir, &hint);
     }

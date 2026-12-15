@@ -25,9 +25,12 @@
           :key="seg.key"
           :d="seg.path"
           :stroke="seg.color"
-          :stroke-width="seg.isActive ? 11 : 9"
+          :stroke-width="seg.isActive || highlightedType === seg.activityType || selectedBlockId === seg.key ? 12 : 9.5"
+          :stroke-opacity="highlightedType && highlightedType !== seg.activityType ? 0.26 : 1"
           fill="none"
           stroke-linecap="butt"
+          class="arc-seg"
+          @click="onArcTap(seg)"
         >
           <title>{{ seg.tooltip }}</title>
         </path>
@@ -93,14 +96,33 @@
       </svg>
 
       <div class="legend-list" v-if="legendItems.length > 0">
-        <div v-for="item in legendItems" :key="item.name" class="legend-item">
+        <button
+          v-for="item in legendItems"
+          :key="item.name"
+          type="button"
+          class="legend-item"
+          :class="{ active: highlightedType === item.name }"
+          @click="$emit('selectType', highlightedType === item.name ? null : item.name)"
+        >
           <span class="legend-swatch" :style="{ background: item.color }"></span>
           <span class="legend-name">{{ item.label }}</span>
-        </div>
+        </button>
       </div>
       <div class="legend-empty" v-else>
         <span>No intervals in window</span>
       </div>
+    </div>
+    <div v-if="selectedSeg" class="arc-inspect-bar">
+      <span class="insp-dot" :style="{ background: selectedSeg.color }"></span>
+      <strong class="insp-title">{{ selectedSeg.title }}</strong>
+      <span class="mono insp-range">{{ selectedSeg.rangeText }}</span>
+      <button
+        type="button"
+        class="btn btn-sm insp-btn"
+        @click="$emit('inspectBlock', selectedSeg.block)"
+      >
+        Adjust
+      </button>
     </div>
   </div>
 </template>
@@ -120,6 +142,10 @@ import {
 
 interface ArcSegment {
   key: string;
+  block: TimeBlockRecord;
+  activityType: string;
+  title: string;
+  rangeText: string;
   path: string;
   color: string;
   isActive: boolean;
@@ -149,12 +175,18 @@ export default defineComponent({
       type: Number,
       required: true,
     },
+    highlightedType: {
+      type: String as PropType<string | null>,
+      default: null,
+    },
   },
+  emits: ['selectType', 'inspectBlock'],
   data() {
     return {
       sunHours: null as SunHoursDto | null,
       nowMs: Date.now(),
       timerId: null as number | null,
+      selectedBlockId: null as string | null,
     };
   },
   computed: {
@@ -206,12 +238,17 @@ export default defineComponent({
         const label = activityLabel(this.activityTypes, b.payload.activity_type);
         const path = this.buildArcPath(startDeg, endDeg, this.arcRadius);
         const endTxt = b.payload.end_ms === null ? 'now' : formatClockHm(b.payload.end_ms);
+        const title = b.payload.title || label;
         segments.push({
           key: b.id,
+          block: b,
+          activityType: b.payload.activity_type,
+          title,
+          rangeText: `${formatClockHm(b.payload.start_ms)} → ${endTxt}`,
           path,
           color,
           isActive: b.payload.end_ms === null,
-          tooltip: `${b.payload.title || label} (${label}) · ${formatClockHm(b.payload.start_ms)}–${endTxt}`,
+          tooltip: `${title} (${label}) · ${formatClockHm(b.payload.start_ms)}–${endTxt}`,
         });
       }
 
@@ -253,8 +290,16 @@ export default defineComponent({
       }
       return items;
     },
+    selectedSeg(): ArcSegment | null {
+      if (!this.selectedBlockId) return null;
+      return this.arcSegments.find((s) => s.key === this.selectedBlockId) || null;
+    },
   },
   methods: {
+    onArcTap(seg: ArcSegment) {
+      this.selectedBlockId = this.selectedBlockId === seg.key ? null : seg.key;
+      this.$emit('selectType', this.highlightedType === seg.activityType ? null : seg.activityType);
+    },
     polarToCartesian(cx: number, cy: number, radius: number, angleDeg: number) {
       const rad = ((angleDeg - 180) * Math.PI) / 180.0;
       return {
@@ -344,12 +389,70 @@ export default defineComponent({
   padding-right: 0.25rem;
 }
 
+.arc-seg {
+  cursor: pointer;
+  transition: stroke-opacity 0.15s ease, stroke-width 0.15s ease;
+}
+
 .legend-item {
   display: flex;
   align-items: center;
   gap: 0.4rem;
   font-size: 11px;
   color: var(--text-2);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.legend-item:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.legend-item.active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.arc-inspect-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11px;
+}
+
+.insp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.insp-title {
+  color: var(--text);
+}
+
+.insp-range {
+  color: var(--text-2);
+}
+
+.insp-btn {
+  margin-left: auto;
+  padding: 0.2rem 0.55rem;
+  min-height: 24px;
+  font-size: 10px;
 }
 
 .legend-swatch {

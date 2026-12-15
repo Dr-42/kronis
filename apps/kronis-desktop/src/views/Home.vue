@@ -34,50 +34,9 @@
       </div>
     </div>
 
-    <div v-if="live" class="live-telemetry-bar card">
-      <div class="live-left">
-        <span class="badge" :class="live.hub_running ? 'badge-green' : ''">
-          {{ live.hub_running ? `Hub ${live.hub_addr}` : 'Hub offline' }}
-        </span>
-        <span class="badge" v-if="live.last_device_id">
-          {{ live.last_device_id }} · {{ live.total_events }} ev
-        </span>
-        <span class="badge" v-if="live.latest_hr_bpm !== null">
-          HR {{ Math.round(live.latest_hr_bpm) }} bpm
-        </span>
-        <span class="badge" v-if="live.latest_battery_pct !== null">
-          Bat {{ Math.round(live.latest_battery_pct) }}%
-        </span>
-        <span class="badge badge-accent" v-if="live.latest_motion_pattern">
-          motion: {{ live.latest_motion_pattern }}
-        </span>
-        <span class="badge">
-          zone: {{ live.context_zone }} · {{ live.digital_absent ? 'digital:absent' : (live.context_app || 'digital:on') }}
-        </span>
-        <span class="badge" v-if="live.latest_windows_count > 0">
-          {{ live.latest_windows_count }}w / {{ live.latest_clusters_count }}c
-        </span>
-        <span class="badge" v-if="live.active_cluster_id">
-          {{ live.active_cluster_id }}
-        </span>
-        <span class="badge" v-if="live.ai_backend">
-          ai: {{ live.ai_backend === 'system_one_http' ? 'laya+cluster' : 'cluster+rules' }}
-          <template v-if="live.ai_leader_device_name">
-            {{ live.is_this_device_ai_leader ? ` @ ${live.ai_leader_device_name}` : ` → ${live.ai_leader_device_name}` }}
-          </template>
-        </span>
-        <span class="badge badge-accent" v-if="live.top_pattern_matches && live.top_pattern_matches.length > 0">
-          prior: {{ live.top_pattern_matches[0].label }} ({{ Math.round(live.top_pattern_matches[0].score * 100) }}%)
-        </span>
-      </div>
-      <button type="button" class="btn btn-sm" :disabled="busy" @click="runAiPass">
-        Run AI Pass
-      </button>
-    </div>
-
     <div v-if="pendingInferences.length > 0" class="inference-strip card">
       <div class="inf-strip-head">
-        <span class="badge badge-accent">Proposed Inference ({{ pendingInferences.length }})</span>
+        <span class="badge badge-accent">Proposed Switch ({{ pendingInferences.length }})</span>
         <router-link to="/graph" class="inf-link">Inspect in Graph →</router-link>
       </div>
       <div class="inf-items">
@@ -85,7 +44,7 @@
           <div class="inf-main">
             <strong>{{ inf.label }}</strong>
             <span class="badge">{{ Math.round(inf.confidence * 100) }}%</span>
-            <span v-for="ev in inf.evidence" :key="ev" class="badge">{{ ev }}</span>
+            <span v-for="ev in inf.evidence.slice(0, 4)" :key="ev" class="badge">{{ ev }}</span>
           </div>
           <div class="inf-actions">
             <button
@@ -113,16 +72,29 @@
 
     <div v-else class="home-grid">
       <div class="left-col">
+        <semi-clock
+          class="hero-semiclock"
+          :blocks="blocks"
+          :activeBlock="activeBlock"
+          :activityTypes="activityTypes"
+          :windowStartMs="windowStartMs"
+          :windowEndMs="windowEndMs"
+          :highlightedType="highlightedType"
+          @selectType="highlightedType = $event"
+          @inspectBlock="openAdjustForBlock"
+        />
+
         <status
           :displayName="displayName"
           :activeBlock="activeBlock"
           :activityTypes="activityTypes"
+          @adjustActive="activeBlock && openAdjustForBlock(activeBlock)"
         />
 
         <div v-if="quickTopTypes.length > 0" class="card quick-switch-card">
           <div class="quick-head">
             <span class="section-label" style="margin: 0">Frequent Tasks</span>
-            <span class="quick-hint">1-tap switch</span>
+            <span class="quick-hint">1-tap switch · synced to Watch</span>
           </div>
           <div class="quick-pills">
             <button
@@ -142,13 +114,68 @@
           </div>
         </div>
 
-        <semi-clock
-          :blocks="blocks"
-          :activeBlock="activeBlock"
-          :activityTypes="activityTypes"
-          :windowStartMs="windowStartMs"
-          :windowEndMs="windowEndMs"
-        />
+        <div v-if="live" class="live-pulse-card card">
+          <div class="live-pulse-top">
+            <div class="pulse-summary">
+              <span class="pulse-dot" :class="{ live: live.hub_running }"></span>
+              <span class="pulse-status-text">
+                {{ live.last_device_id || live.device_name }}
+              </span>
+              <span v-if="live.latest_hr_bpm !== null" class="badge">
+                {{ Math.round(live.latest_hr_bpm) }} bpm
+              </span>
+              <span v-if="live.latest_battery_pct !== null" class="badge">
+                {{ Math.round(live.latest_battery_pct) }}% bat
+              </span>
+              <span class="badge">{{ live.context_zone }}</span>
+              <span
+                v-if="live.top_pattern_matches && live.top_pattern_matches.length > 0"
+                class="badge badge-accent"
+              >
+                prior: {{ live.top_pattern_matches[0].label }} ({{ Math.round(live.top_pattern_matches[0].score * 100) }}%)
+              </span>
+            </div>
+
+            <div class="pulse-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :aria-expanded="showInspector"
+                @click="showInspector = !showInspector"
+              >
+                {{ showInspector ? 'Hide' : 'Inspector' }}
+              </button>
+              <button type="button" class="btn btn-sm" :disabled="busy" @click="runAiPass">
+                Run AI Pass
+              </button>
+            </div>
+          </div>
+
+          <div v-if="showInspector" class="pulse-inspector">
+            <span class="badge" :class="live.hub_running ? 'badge-green' : ''">
+              {{ live.hub_running ? `Hub ${live.hub_addr}` : 'Hub offline' }}
+            </span>
+            <span class="badge">{{ live.total_events }} probe events</span>
+            <span class="badge" v-if="live.latest_motion_pattern">
+              motion: {{ live.latest_motion_pattern }}
+            </span>
+            <span class="badge">
+              {{ live.digital_absent ? 'digital: absent' : `app: ${live.context_app || 'active'}` }}
+            </span>
+            <span class="badge" v-if="live.latest_windows_count > 0">
+              {{ live.latest_windows_count }}w / {{ live.latest_clusters_count }}c
+            </span>
+            <span class="badge" v-if="live.active_cluster_id">
+              cluster: {{ live.active_cluster_id }}
+            </span>
+            <span class="badge" v-if="live.ai_backend">
+              ai: {{ live.ai_backend === 'system_one_http' ? 'laya+cluster' : 'cluster+rules' }}
+              <template v-if="live.ai_leader_device_name">
+                {{ live.is_this_device_ai_leader ? ` @ ${live.ai_leader_device_name}` : ` → ${live.ai_leader_device_name}` }}
+              </template>
+            </span>
+          </div>
+        </div>
 
         <micro-label-deck
           :microLabels="microLabels"
@@ -165,11 +192,20 @@
           <span class="section-label" style="margin: 0">
             Contiguous Intervals ({{ blocks.length }})
           </span>
-          <span class="cards-hint">Right-click or tap Split / Adjust</span>
+          <button
+            v-if="highlightedType"
+            type="button"
+            class="btn btn-sm"
+            @click="highlightedType = null"
+          >
+            Clear Filter ×
+          </button>
+          <span v-else class="cards-hint">Tap Split or Adjust</span>
         </div>
         <time-cards
           :blocks="blocks"
           :activityTypes="activityTypes"
+          :highlightedType="highlightedType"
           @splitBlock="openSplitModal"
           @adjustBlock="openAdjustModal"
         />
@@ -260,6 +296,8 @@ export default defineComponent({
       busy: false,
       errorText: '',
       dayOffset: 0,
+      showInspector: false,
+      highlightedType: null as string | null,
       displayName: 'Dr-42',
       activeBlock: null as TimeBlockRecord | null,
       blocks: [] as TimeBlockRecord[],
@@ -430,6 +468,14 @@ export default defineComponent({
       this.postBlock = payload.post;
       this.activeModal = 'adjust';
     },
+    openAdjustForBlock(block: TimeBlockRecord) {
+      const sorted = [...this.blocks].sort((a, b) => a.payload.start_ms - b.payload.start_ms);
+      const idx = sorted.findIndex((b) => b.id === block.id);
+      this.selectedBlock = block;
+      this.preBlock = idx > 0 ? sorted[idx - 1] : null;
+      this.postBlock = idx >= 0 && idx + 1 < sorted.length ? sorted[idx + 1] : null;
+      this.activeModal = 'adjust';
+    },
     async handleAdjustBlock(payload: {
       nodeId: string;
       newStartMs: number;
@@ -520,7 +566,8 @@ export default defineComponent({
 
 <style scoped>
 .home-view {
-  padding: 1.25rem 1.5rem 2rem;
+  padding: clamp(0.85rem, 2.2vw, 1.45rem);
+  padding-bottom: 2rem;
   width: 100%;
 }
 
@@ -541,21 +588,63 @@ export default defineComponent({
   font-size: 11px;
 }
 
-.live-telemetry-bar {
+.live-pulse-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.65rem 0.9rem;
+}
+
+.live-pulse-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 0.5rem;
-  margin-bottom: 0.9rem;
-  padding: 0.6rem 0.85rem;
 }
 
-.live-left {
+.pulse-summary {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex-shrink: 0;
+}
+
+.pulse-dot.live {
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+}
+
+.pulse-status-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pulse-actions {
+  display: flex;
+  align-items: center;
   gap: 0.4rem;
+}
+
+.pulse-inspector {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--border);
+}
+
+.timeline-ribbon-host {
+  margin-bottom: 0.95rem;
 }
 
 .inference-strip {
@@ -646,6 +735,11 @@ export default defineComponent({
 @media (max-width: 960px) {
   .home-grid {
     grid-template-columns: 1fr;
+  }
+
+  .quick-pill {
+    padding: 0.44rem 0.72rem;
+    min-height: 36px;
   }
 }
 

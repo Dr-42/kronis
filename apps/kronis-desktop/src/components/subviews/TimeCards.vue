@@ -14,6 +14,7 @@
         :block="card"
         :activityTypes="activityTypes"
         :nowMs="nowMs"
+        :dimmed="highlightedType !== null && highlightedType !== card.payload.activity_type"
         @split="emitSplit(card)"
         @adjust="emitAdjust(card)"
       />
@@ -53,6 +54,10 @@ export default defineComponent({
     activityTypes: {
       type: Array as PropType<ActivityTypeDto[]>,
       required: true,
+    },
+    highlightedType: {
+      type: String as PropType<string | null>,
+      default: null,
     },
   },
   emits: ['splitBlock', 'adjustBlock'],

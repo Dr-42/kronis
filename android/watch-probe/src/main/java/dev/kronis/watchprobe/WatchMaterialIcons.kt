@@ -99,7 +99,7 @@ object WatchMaterialIcons {
 
     private fun basePathFor(iconKey: String, overridePath: String? = null): Path {
         val rawCustom = overridePath?.trim().orEmpty()
-        if (rawCustom.isNotEmpty() && rawCustom.length <= 8192) {
+        if (rawCustom.isNotEmpty() && !rawCustom.equals("null", ignoreCase = true) && rawCustom.length <= 8192) {
             val cacheKey = "custom:$rawCustom"
             return parsedCache.getOrPut(cacheKey) {
                 parseSvgPath(rawCustom)

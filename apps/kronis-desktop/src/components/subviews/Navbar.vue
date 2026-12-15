@@ -182,6 +182,7 @@ export default defineComponent({
         '/graph': 'Knowledge Graph',
         '/history': 'History',
         '/analysis': 'Analysis',
+        '/fitness': 'Health & Fitness',
         '/mesh': 'Mesh & Telemetry',
       };
       return map[this.$route.path] || 'Kronis';
@@ -225,12 +226,19 @@ export default defineComponent({
         this.menuOpen = false;
       }
     },
+    onDocKeydown(ev: KeyboardEvent) {
+      if (ev.key === 'Escape' && this.menuOpen) {
+        this.menuOpen = false;
+      }
+    },
   },
   mounted() {
     document.addEventListener('click', this.onDocClick);
+    document.addEventListener('keydown', this.onDocKeydown);
   },
   beforeUnmount() {
     document.removeEventListener('click', this.onDocClick);
+    document.removeEventListener('keydown', this.onDocKeydown);
   },
 });
 </script>

@@ -195,6 +195,8 @@ pub struct HubGpsHint {
     pub watch_menu_mode: Option<String>,
     #[serde(default)]
     pub watch_quick_picks: Vec<HubWatchQuickPick>,
+    #[serde(default)]
+    pub known_hub_hosts: Vec<String>,
 }
 
 pub fn hub_hint_path(data_dir: &Path) -> PathBuf {
@@ -544,6 +546,11 @@ pub async fn handle_connection(
                 && let Ok(arr) = serde_json::to_value(hint.watch_quick_picks)
             {
                 obj.insert("watch_quick_picks".to_string(), arr);
+            }
+            if !hint.known_hub_hosts.is_empty()
+                && let Ok(arr) = serde_json::to_value(hint.known_hub_hosts)
+            {
+                obj.insert("known_hub_hosts".to_string(), arr);
             }
         }
         if let Ok(reply_json) = serde_json::to_string(&Value::Object(obj)) {

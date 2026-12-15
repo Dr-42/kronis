@@ -121,6 +121,127 @@ impl KronisDb {
         Ok(TimeBlockRecord { id, payload })
     }
 
+    /// Replays an offline or delayed switch event timestamped at `ts_ms`.
+    /// When `ts_ms` is current or ahead of the active block, delegates to
+    /// `start_or_switch_timeblock`; when `ts_ms` falls in an earlier interval,
+    /// inserts/splits cleanly at `ts_ms` so buffered watch taps are never dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replay_historical_switch(
+        &self,
+        owner: &str,
+        space: &str,
+        ts_ms: i64,
+        activity_type: &str,
+        title: &str,
+        source: &str,
+        evidence: Vec<String>,
+    ) -> Result<TimeBlockRecord> {
+        let active_start = self.active_timeblock(space)?.map(|b| b.payload.start_ms);
+        if active_start.is_none_or(|s| ts_ms >= s) {
+            return self.start_or_switch_timeblock(
+                owner,
+                space,
+                ts_ms,
+                activity_type,
+                title,
+                source,
+                evidence,
+            );
+        }
+
+        let enclosing = self
+            .query_timeblocks_overlapping(ts_ms, ts_ms + 1, space)?
+            .into_iter()
+            .find(|b| {
+                b.payload.start_ms <= ts_ms
+                    && b.payload.end_ms.is_none_or(|end_ms| ts_ms < end_ms)
+            });
+
+        if let Some(target) = enclosing {
+            if target.payload.activity_type == activity_type {
+                return Ok(target);
+            }
+            if ts_ms > target.payload.start_ms {
+                let (_, after) = self.split_timeblock(
+                    owner,
+                    space,
+                    &target.id,
+                    ts_ms,
+                    &target.payload.activity_type,
+                    &target.payload.title,
+                    activity_type,
+                    title,
+                )?;
+                if let Some(mut node) = self.get_node(&after.id)? {
+                    let mut p = after.payload.clone();
+                    p.source = source.to_string();
+                    for ev in evidence {
+                        if !p.evidence.contains(&ev) {
+                            p.evidence.push(ev);
+                        }
+                    }
+                    node.updated_at = now_ms();
+                    node.payload = serde_json::to_value(&p)?;
+                    self.upsert_node(&node)?;
+                    return Ok(TimeBlockRecord {
+                        id: after.id,
+                        payload: p,
+                    });
+                }
+                return Ok(after);
+            }
+            // Exact start boundary match: replace existing historical block in place.
+            if let Some(mut node) = self.get_node(&target.id)? {
+                let mut p = target.payload.clone();
+                p.activity_type = activity_type.to_string();
+                p.title = title.to_string();
+                p.source = source.to_string();
+                for ev in evidence {
+                    if !p.evidence.contains(&ev) {
+                        p.evidence.push(ev);
+                    }
+                }
+                node.updated_at = now_ms();
+                node.payload = serde_json::to_value(&p)?;
+                self.upsert_node(&node)?;
+                return Ok(TimeBlockRecord {
+                    id: target.id,
+                    payload: p,
+                });
+            }
+        }
+
+        // Unfilled historical gap before a later block.
+        let next_start = self
+            .query_timeblocks_overlapping(ts_ms, i64::MAX / 2, space)?
+            .into_iter()
+            .filter(|b| b.payload.start_ms > ts_ms)
+            .map(|b| b.payload.start_ms)
+            .min();
+        let payload = TimeBlockPayload {
+            start_ms: ts_ms,
+            end_ms: next_start,
+            activity_type: activity_type.to_string(),
+            title: title.to_string(),
+            source: source.to_string(),
+            confidence: None,
+            evidence,
+        };
+        let id = new_uuid_v7();
+        let now = now_ms();
+        self.upsert_node(&Node {
+            id: id.clone(),
+            kind: "TimeBlock".to_string(),
+            space: space.to_string(),
+            owner: owner.to_string(),
+            created_at: ts_ms,
+            updated_at: now,
+            deleted: false,
+            payload: serde_json::to_value(&payload)?,
+        })?;
+        Ok(TimeBlockRecord { id, payload })
+    }
+
     /// Returns all TimeBlocks overlapping `[win_start_ms, win_end_ms]` without splitting across midnight.
     pub fn query_timeblocks_overlapping(
         &self,
@@ -733,5 +854,54 @@ mod tests {
         assert_eq!(all[2].payload.activity_type, "break.rest");
         assert_eq!(all[2].payload.start_ms, sleep_end);
         assert!(all[2].payload.end_ms.is_none());
+    }
+
+    #[test]
+    fn offline_historical_watch_replay_inserts_into_past_without_failing() {
+        let db = KronisDb::open_in_memory().expect("open");
+        let t0 = 1_797_200_000_000i64;
+        let t_phone = t0 + 4 * 3_600_000;
+        let t_watch_1 = t0 + 3_600_000;
+        let t_watch_2 = t0 + 2 * 3_600_000;
+
+        db.start_or_switch_timeblock("dr42", "private", t0, "break.rest", "Coffee", "manual", vec![])
+            .expect("coffee");
+        db.start_or_switch_timeblock("dr42", "private", t_phone, "coding", "Coding", "manual", vec![])
+            .expect("phone coding");
+
+        // Delayed watch taps arrive after Phone already started a later active block.
+        db.replay_historical_switch(
+            "dr42",
+            "private",
+            t_watch_1,
+            "clinical.rounds",
+            "Clinical Rounds",
+            "watch_microlabel",
+            vec!["watch:hospital:clinical.rounds".into()],
+        )
+        .expect("replay watch 1");
+        db.replay_historical_switch(
+            "dr42",
+            "private",
+            t_watch_2,
+            "study.pathology",
+            "Study Pathology",
+            "watch_microlabel",
+            vec!["watch:hospital:study.pathology".into()],
+        )
+        .expect("replay watch 2");
+
+        let all = db
+            .query_timeblocks_overlapping(t0, t_phone + 3_600_000, "private")
+            .expect("query");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].payload.activity_type, "break.rest");
+        assert_eq!(all[0].payload.end_ms, Some(t_watch_1));
+        assert_eq!(all[1].payload.activity_type, "clinical.rounds");
+        assert_eq!(all[1].payload.end_ms, Some(t_watch_2));
+        assert_eq!(all[2].payload.activity_type, "study.pathology");
+        assert_eq!(all[2].payload.end_ms, Some(t_phone));
+        assert_eq!(all[3].payload.activity_type, "coding");
+        assert!(all[3].payload.end_ms.is_none());
     }
 }

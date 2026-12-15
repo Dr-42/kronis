@@ -1,5 +1,9 @@
 <template>
-  <div class="time-card" :class="{ active: isActive }" :style="{ borderLeftColor: colorHex }">
+  <div
+    class="time-card"
+    :class="{ active: isActive, dimmed }"
+    :style="{ borderLeftColor: colorHex }"
+  >
     <div class="card-main">
       <div class="card-top">
         <span class="card-title">{{ block.payload.title || label }}</span>
@@ -61,6 +65,10 @@ export default defineComponent({
     nowMs: {
       type: Number,
       default: () => Date.now(),
+    },
+    dimmed: {
+      type: Boolean,
+      default: false,
     },
   },
   emits: ['split', 'adjust'],
@@ -127,6 +135,10 @@ export default defineComponent({
 
 .time-card.active {
   background: var(--surface-2);
+}
+
+.time-card.dimmed {
+  opacity: 0.42;
 }
 
 .card-main {

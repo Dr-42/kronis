@@ -263,6 +263,8 @@ class CollectorService : Service(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
+        HubSender.init(this)
+        HubDiscovery.startNsdDiscovery(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         logBuffer = TelemetryLogBuffer(this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
@@ -702,7 +704,7 @@ class CollectorService : Service(), SensorEventListener {
                             put("kind", "watchface_ping")
                             put("value", 1.0)
                         }
-                        val pingAck = HubSender.sendEventsWithAck(config, listOf(ping))
+                        val pingAck = HubSender.sendEventsWithAck(config, listOf(ping), this)
                         if (pingAck.ok) {
                             anyOk = true
                             latestAlert = pingAck.alertJson
@@ -713,7 +715,7 @@ class CollectorService : Service(), SensorEventListener {
                     break
                 }
 
-                val ack = HubSender.sendEventsWithAck(config, slice.events)
+                val ack = HubSender.sendEventsWithAck(config, slice.events, this)
                 if (!ack.ok) {
                     Log.w(TAG, "Log dump failed; keeping ${logBuffer.sizeBytes()} B on disk")
                     WatchFaceState.updateFromCollector(
@@ -739,6 +741,9 @@ class CollectorService : Service(), SensorEventListener {
                 WatchMenuCache.updateFromHubReply(this, latestAlert)
                 updateWatchGpsPolicy(latestAlert)
                 handleHubAlert(latestAlert)
+                val uiAfter = WatchMenuCache.read(this)
+                val allowBlock = uiAfter.localSwitchTsMs == 0L ||
+                    (latestAlert?.optLong("active_start_ms", 0L) ?: 0L) >= uiAfter.localSwitchTsMs
                 val freshLocalHr = lastHrBpm.takeIf {
                     it > 0.0 && (System.currentTimeMillis() - lastHrSampleMs) < 300_000L
                 }
@@ -750,7 +755,8 @@ class CollectorService : Service(), SensorEventListener {
                     gpsMode = currentGpsMode(),
                     syncOk = true,
                     hubReply = latestAlert,
-                    broadcastComplications = true
+                    broadcastComplications = true,
+                    allowBlockOverwrite = allowBlock
                 )
                 pendingStepsDelta = 0L
                 unpushedStepsDelta = 0L
