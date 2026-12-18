@@ -391,34 +391,48 @@ class MainActivity : Activity() {
         val cfg = HubConfig.load(this)
         ioExecutor.execute {
             val buf = TelemetryLogBuffer(this)
+            var latestAck: HubSender.SendAck? = null
+
+            // 1. Always drain interactive 1-tap priority switches FIRST (never behind 30k+ IMU rows).
+            val prio = buf.readPriorityBatch(100)
+            if (prio.events.isNotEmpty()) {
+                val ack = HubSender.sendEventsWithAck(cfg, prio.events, this)
+                if (ack.ok) {
+                    buf.consumePriorityLines(prio.linesRead)
+                    latestAck = ack
+                }
+            }
+            WatchMenuCache.setPendingSyncCount(this, buf.priorityCount())
+
+            // 2. Drain a slice of queued sensor logs if connected.
             val batch = buf.readHeadBatch(500)
             if (batch.events.isNotEmpty()) {
                 val ack = HubSender.sendEventsWithAck(cfg, batch.events, this)
                 if (ack.ok) {
                     buf.consumeHeadLines(batch.linesRead)
-                    if (ack.alertJson != null) {
-                        WatchMenuCache.updateFromHubReply(this, ack.alertJson)
-                    } else {
-                        WatchMenuCache.clearPendingSync(this)
-                    }
-                    runOnUiThread {
-                        syncFromCacheAndRefresh(CollectorService.isRunning)
-                    }
-                    return@execute
+                    latestAck = ack
                 }
             }
 
-            val ping = JSONObject().apply {
-                put("ts_ms", System.currentTimeMillis())
-                put("kind", "watch_app_open")
-                put("value", 1.0)
-            }
-            val ack = HubSender.sendEventsWithAck(cfg, listOf(ping), this)
-            if (ack.ok && ack.alertJson != null) {
-                WatchMenuCache.updateFromHubReply(this, ack.alertJson)
-                runOnUiThread {
-                    syncFromCacheAndRefresh(CollectorService.isRunning)
+            if (latestAck == null || latestAck!!.alertJson == null) {
+                val ping = JSONObject().apply {
+                    put("ts_ms", System.currentTimeMillis())
+                    put("kind", "watch_app_open")
+                    put("value", 1.0)
                 }
+                val pingAck = HubSender.sendEventsWithAck(cfg, listOf(ping), this)
+                if (pingAck.ok) {
+                    latestAck = pingAck
+                }
+            }
+
+            val ackFinal = latestAck
+            if (ackFinal != null && ackFinal.ok && ackFinal.alertJson != null) {
+                WatchMenuCache.updateFromHubReply(this, ackFinal.alertJson)
+                WatchMenuCache.setPendingSyncCount(this, buf.priorityCount())
+            }
+            runOnUiThread {
+                syncFromCacheAndRefresh(CollectorService.isRunning)
             }
         }
     }
@@ -948,7 +962,8 @@ class MainActivity : Activity() {
             showFeedback("Flagging Wrong label...", isOk = true)
         }
 
-        // 2. Append durably to local disk ring buffer so it is NEVER lost outdoors.
+        // 2. Append to priority queue BEFORE attempting transport so even app-kill doesn't drop it,
+        //    and send ONLY pending priority switches immediately (bypassing any 30k+ IMU backlog!).
         val ev = JSONObject().apply {
             put("ts_ms", now)
             put("kind", "micro_label")
@@ -957,22 +972,22 @@ class MainActivity : Activity() {
             put("is_negative", isNeg)
         }
         val buf = TelemetryLogBuffer(this)
-        buf.appendEvents(listOf(ev))
+        buf.appendPriorityEvent(ev)
+        WatchMenuCache.setPendingSyncCount(this, buf.priorityCount())
 
-        // 3. Flush over best available path (Bluetooth Companion <-> Phone OR Wi-Fi/NSD LAN).
+        // 3. Flush ONLY the priority switch queue immediately over BT companion <-> Phone or Wi-Fi/NSD.
         val cfg = HubConfig.load(this)
         ioExecutor.execute {
-            val batch = buf.readHeadBatch(500)
-            val toSend = if (batch.events.isNotEmpty()) batch.events else listOf(ev)
+            val prio = buf.readPriorityBatch(100)
+            val toSend = if (prio.events.isNotEmpty()) prio.events else listOf(ev)
             val ack = HubSender.sendEventsWithAck(cfg, toSend, this)
             if (ack.ok) {
-                if (batch.linesRead > 0) {
-                    buf.consumeHeadLines(batch.linesRead)
+                if (prio.linesRead > 0) {
+                    buf.consumePriorityLines(prio.linesRead)
                 }
+                WatchMenuCache.setPendingSyncCount(this, buf.priorityCount())
                 if (ack.alertJson != null) {
                     WatchMenuCache.updateFromHubReply(this, ack.alertJson)
-                } else {
-                    WatchMenuCache.clearPendingSync(this)
                 }
             }
             runOnUiThread {

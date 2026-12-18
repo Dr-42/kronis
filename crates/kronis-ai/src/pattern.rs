@@ -364,8 +364,15 @@ pub fn evaluate_pattern_snapshot(
     let mut cooccurrences: Vec<(String, String)> = Vec::new();
     let mut seen_block_cluster_pairs: HashSet<(String, usize)> = HashSet::new();
     let mut circadian_hits: HashMap<String, usize> = HashMap::new();
+    let mut app_hits: HashMap<String, usize> = HashMap::new();
     let mut confirmed_counts: HashMap<String, usize> = HashMap::new();
     let mut total_confirmed = 0usize;
+    let active_app_lower = ctx
+        .active_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
 
     // Pair current rolling windows with overlapping historical/active blocks cleanly.
     let min_win_ms = windows.first().map(|w| w.start_ms).unwrap_or(latest.start_ms);
@@ -395,6 +402,18 @@ pub fn evaluate_pattern_snapshot(
                     && seen_block_cluster_pairs.insert((cid.to_string(), block_idx))
                 {
                     cooccurrences.push((cid.to_string(), tb.activity_type.clone()));
+                }
+                if !digital_absent
+                    && let Some(ev_app) = ev.strip_prefix("app:")
+                {
+                    let ev_app_l = ev_app.trim().to_ascii_lowercase();
+                    if ev_app_l == app_group
+                        || active_app_lower
+                            .as_deref()
+                            .is_some_and(|cur| ev_app_l == cur)
+                    {
+                        *app_hits.entry(key.clone()).or_insert(0) += 1;
+                    }
                 }
             }
             let _ = idx;
@@ -452,6 +471,7 @@ pub fn evaluate_pattern_snapshot(
         let key = cs.label.to_ascii_lowercase();
         let circ_bonus = (*circadian_hits.get(&key).unwrap_or(&0) as f32).min(5.0) * 0.03;
         let zone_bonus = (*zone_label_hits.get(&key).unwrap_or(&0) as f32).min(4.0) * 0.04;
+        let app_bonus = (*app_hits.get(&key).unwrap_or(&0) as f32).min(4.0) * 0.07;
         // Catch-all sedentary / legacy missing-IMU clusters (many distinct labels, low PMI) must
         // stay weakly calibrated so they cannot emit confident false-switch priors into Laya.
         let discriminative = clusters.len() > 1
@@ -463,14 +483,16 @@ pub fn evaluate_pattern_snapshot(
                 + (cs.p_label_given_cluster as f32) * 0.42
                 + (cs.score.clamp(0.0, 2.0) as f32) * 0.06
                 + circ_bonus
-                + zone_bonus)
+                + zone_bonus
+                + app_bonus)
                 .clamp(0.20, 0.96)
         } else {
             (0.20
                 + (cs.p_label_given_cluster as f32) * 0.10
                 + circ_bonus * 0.4
-                + zone_bonus * 0.4)
-                .clamp(0.18, 0.34)
+                + zone_bonus * 0.4
+                + app_bonus)
+                .clamp(0.18, 0.62)
         };
 
         let mut evidence = vec![
@@ -481,6 +503,9 @@ pub fn evaluate_pattern_snapshot(
             ),
             format!("circadian:{current_circadian}"),
         ];
+        if app_bonus > 0.0 {
+            evidence.push(format!("app:{app_group}"));
+        }
         if zone_bonus > 0.0 {
             evidence.push(format!("zone:{location_zone}"));
         }
@@ -496,6 +521,33 @@ pub fn evaluate_pattern_snapshot(
                 evidence,
             },
         );
+    }
+
+    // Add app-specific priors even when a confirmed app->activity association hasn't clustered separately yet.
+    if !digital_absent && !app_hits.is_empty() {
+        let total_app_hits: usize = app_hits.values().sum();
+        for (label_lower, hit_cnt) in &app_hits {
+            if *hit_cnt == 0 || candidate_map.contains_key(label_lower) {
+                continue;
+            }
+            let frac = (*hit_cnt as f32) / (total_app_hits.max(1) as f32);
+            let prior = (0.34 + frac * 0.34).clamp(0.34, 0.68);
+            candidate_map.insert(
+                label_lower.clone(),
+                PatternMatchCandidate {
+                    label: label_lower.clone(),
+                    score: prior,
+                    cluster_pmi_score: 0.25,
+                    p_label_given_cluster: frac as f64,
+                    support_count: *hit_cnt,
+                    evidence: vec![
+                        format!("cluster:{}", cluster_match.cluster_id),
+                        format!("app:{app_group}"),
+                        format!("app_habit:{app_group}_x{hit_cnt}"),
+                    ],
+                },
+            );
+        }
     }
 
     // Add pure circadian + habit priors as low/medium Propose priors when no direct cluster co-occurrence exists yet.

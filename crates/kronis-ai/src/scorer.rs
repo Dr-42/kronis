@@ -78,7 +78,7 @@ impl DecisionScorer {
     pub fn new(model_version: impl Into<String>) -> Self {
         Self {
             model_version: model_version.into(),
-            penalty_step: 0.35,
+            penalty_step: 0.20,
             wrong_label_counts: HashMap::new(),
         }
     }
@@ -117,11 +117,7 @@ impl DecisionScorer {
                 );
             }
         }
-        let penalty = if count >= 2 {
-            1.0
-        } else {
-            (count as f32) * self.penalty_step
-        };
+        let penalty = ((count as f32) * self.penalty_step).min(0.45);
         let calibrated = (candidate.confidence - penalty).clamp(0.0, 1.0);
         let band = classify_band(calibrated);
         let mut evidence = if candidate.evidence.is_empty() {
@@ -222,7 +218,7 @@ mod tests {
 
         let after_one = scorer.score_candidate(&candidate, "cytology_lab");
         assert_eq!(after_one.band, InferenceBand::Propose);
-        assert!((after_one.confidence - 0.59).abs() < 1e-5);
+        assert!((after_one.confidence - 0.74).abs() < 1e-5);
 
         let db = KronisDb::open_in_memory().expect("open db");
         let node_id = persist_feedback_to_db(&db, "dr42", "private", None, &fb).expect("persist");
@@ -242,8 +238,8 @@ mod tests {
             evidence: vec!["laya".into()],
             rule_id: "laya".into(),
         };
-        // Rejection under "inference_review" must penalize candidates scored under zone "home".
+        // Rejection under "inference_review" nudges down candidates scored under zone "home" without blacklisting them forever.
         let penalized_home = scorer_global.score_candidate(&cores_cand, "home");
-        assert!((penalized_home.confidence - 0.27).abs() < 1e-5);
+        assert!((penalized_home.confidence - 0.42).abs() < 1e-5);
     }
 }

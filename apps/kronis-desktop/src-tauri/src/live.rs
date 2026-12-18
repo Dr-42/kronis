@@ -186,6 +186,8 @@ pub struct DevicePresenceDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MeshTelemetryContext {
     pub captured_at_ms: i64,
+    #[serde(default)]
+    pub app_changed_at_ms: i64,
     pub location_zone: String,
     pub active_app: Option<String>,
     pub screen_locked: bool,
@@ -635,8 +637,20 @@ impl LiveRuntime {
             windows.drain(0..drop_cnt);
         }
         let digital_absent = ctx.screen_locked || ctx.active_app.is_none();
+        let mut guard = self.local_telemetry_context.lock().await;
+        let app_changed_at_ms = match guard.as_ref() {
+            Some(prev)
+                if prev.active_app == ctx.active_app
+                    && prev.screen_locked == ctx.screen_locked
+                    && prev.app_changed_at_ms > 0 =>
+            {
+                prev.app_changed_at_ms
+            }
+            _ => now,
+        };
         let next = MeshTelemetryContext {
             captured_at_ms: now,
+            app_changed_at_ms,
             location_zone: ctx.location_zone.clone(),
             active_app: ctx.active_app.clone(),
             screen_locked: ctx.screen_locked,
@@ -644,7 +658,6 @@ impl LiveRuntime {
             is_night: ctx.is_night,
             windows,
         };
-        let mut guard = self.local_telemetry_context.lock().await;
         let meaningful_change = match guard.as_ref() {
             None => true,
             Some(prev) => {
@@ -1915,19 +1928,36 @@ impl LiveRuntime {
             .iter()
             .find(|(_, rc)| !rc.windows.is_empty())
             .cloned();
+        let local_app_changed_ms = self
+            .local_telemetry_context
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.app_changed_at_ms)
+            .unwrap_or(0);
         let freshest_active_remote = leader
             .remote_contexts
             .iter()
-            .find(|(_, rc)| !rc.digital_absent && rc.active_app.is_some())
+            .filter(|(_, rc)| !rc.digital_absent && rc.active_app.is_some())
+            .max_by_key(|(ts, rc)| rc.app_changed_at_ms.max(*ts))
             .cloned();
 
         let has_fresh_remote_windows = remote_with_windows
             .as_ref()
             .map(|(rts, _)| local_windows.is_empty() || *rts > local_last_ts)
             .unwrap_or(false);
-        let has_fresh_remote_app = !has_fresh_remote_windows
-            && local_digital_absent
-            && freshest_active_remote.is_some();
+        let prefer_remote_app = freshest_active_remote
+            .as_ref()
+            .map(|(rts, rc)| {
+                local_digital_absent
+                    || ctx.active_app.is_none()
+                    || (rc.app_changed_at_ms > 0
+                        && local_app_changed_ms > 0
+                        && rc.app_changed_at_ms > local_app_changed_ms + 5_000)
+                    || (local_app_changed_ms == 0 && *rts > local_last_ts)
+            })
+            .unwrap_or(false);
+        let has_fresh_remote_app = !has_fresh_remote_windows && prefer_remote_app;
 
         if !run_inference && !has_fresh_remote_windows && !has_fresh_remote_app {
             return false;
@@ -1942,8 +1972,20 @@ impl LiveRuntime {
             local_windows
         };
 
-        // Prefer active desktop/app context over an idle device's browser/absent state.
-        let (signals, digital_absent) = if !local_digital_absent && ctx.active_app.is_some() {
+        // Prefer whichever mesh device actively switched foreground app most recently over a stale idle node.
+        let (signals, digital_absent) = if prefer_remote_app {
+            let (_, rc) = freshest_active_remote.as_ref().expect("checked");
+            (
+                ContextSignals {
+                    location_zone: Some(rc.location_zone.clone()),
+                    active_app: rc.active_app.clone(),
+                    is_night: rc.is_night,
+                    nearby_tools: Vec::new(),
+                    motion_hint: None,
+                },
+                rc.digital_absent,
+            )
+        } else if !local_digital_absent && ctx.active_app.is_some() {
             (
                 ContextSignals {
                     location_zone: Some(ctx.location_zone.clone()),
@@ -2025,25 +2067,27 @@ impl LiveRuntime {
                     if st.latest_worn == Some(false) { 0.0 } else { 1.0 },
                 )
             };
-            windows.push(FeatureWindow {
-                start_ms: now - 5_000,
-                end_ms: now,
-                event_count: 1,
-                features: FeatureVector {
-                    accel_mag_mean: 9.81,
-                    accel_mag_std: 0.04,
-                    accel_mag_max: 9.88,
-                    accel_mag_zcr: 0.1,
-                    gyro_mag_mean: if digital_absent { 0.01 } else { 0.06 },
-                    gyro_mag_std: 0.02,
-                    hr_mean,
-                    hr_std: 0.0,
-                    steps_count: 0,
-                    worn_ratio,
-                    screen_on_ratio: if digital_absent { 0.0 } else { 1.0 },
-                    digital_absent,
-                },
-            });
+            for offset in [10_000i64, 5_000] {
+                windows.push(FeatureWindow {
+                    start_ms: now - offset,
+                    end_ms: now - offset + 5_000,
+                    event_count: 1,
+                    features: FeatureVector {
+                        accel_mag_mean: 9.81,
+                        accel_mag_std: 0.04,
+                        accel_mag_max: 9.88,
+                        accel_mag_zcr: 0.1,
+                        gyro_mag_mean: if digital_absent { 0.01 } else { 0.06 },
+                        gyro_mag_std: 0.02,
+                        hr_mean,
+                        hr_std: 0.0,
+                        steps_count: 0,
+                        worn_ratio,
+                        screen_on_ratio: if digital_absent { 0.0 } else { 1.0 },
+                        digital_absent,
+                    },
+                });
+            }
         }
 
         let latest = &windows[windows.len() - 1];
@@ -2079,7 +2123,6 @@ impl LiveRuntime {
 
             let mut scorer = DecisionScorer::default();
             let mut recently_rejected: HashSet<String> = HashSet::new();
-            let mut total_neg_counts: HashMap<String, usize> = HashMap::new();
             let mut block_label_cache: HashMap<String, Option<String>> = HashMap::new();
             if let Ok(labels) = db.list_nodes_by_kind("MicroLabel", &space) {
                 for n in labels {
@@ -2120,15 +2163,14 @@ impl LiveRuntime {
                             continue;
                         }
                         let last_pos = last_positive_ms.get(&lower).copied().unwrap_or(0);
-                        // Ignore old rejections that preceded manual usage of that activity
-                        if ml.ts_ms < last_pos && now - ml.ts_ms > 7_200_000 {
+                        // Ignore old rejections that preceded manual usage of that activity.
+                        if ml.ts_ms < last_pos {
                             continue;
                         }
-                        *total_neg_counts.entry(lower.clone()).or_insert(0) += 1;
-                        if now - ml.ts_ms <= 7_200_000 {
+                        if now - ml.ts_ms <= 1_800_000 {
                             recently_rejected.insert(lower.clone());
                         }
-                        if now - ml.ts_ms <= 14 * 86_400_000 {
+                        if now - ml.ts_ms <= 21_600_000 {
                             scorer.record_feedback(&FeedbackRecord::wrong_label(
                                 eff_label,
                                 ml.context,
@@ -2137,11 +2179,6 @@ impl LiveRuntime {
                             ));
                         }
                     }
-                }
-            }
-            for (lbl, cnt) in total_neg_counts {
-                if cnt >= 2 && last_positive_ms.get(&lbl).copied().unwrap_or(0) == 0 {
-                    recently_rejected.insert(lbl);
                 }
             }
 
@@ -2283,11 +2320,14 @@ impl LiveRuntime {
                 || ev.starts_with("motion:walking")
                 || ev.starts_with("tool:")
         });
+        let has_laya_signal = scored.evidence.iter().any(|ev| ev.starts_with("laya:p="));
         let min_propose_conf = if digital_absent
             && !has_concrete_signal
             && matches!(snap.motion_pattern, kronis_ai::MotionPattern::Still | kronis_ai::MotionPattern::ReadingPosture)
         {
             0.72
+        } else if has_concrete_signal || has_laya_signal {
+            0.45
         } else {
             0.55
         };
@@ -2300,7 +2340,7 @@ impl LiveRuntime {
             return false;
         }
         if recent_closed_lower.as_deref() == Some(scored.label.to_ascii_lowercase().as_str())
-            && (!has_concrete_signal || scored.confidence < 0.88)
+            && (!has_concrete_signal || scored.confidence < 0.80)
         {
             return false;
         }
@@ -2310,8 +2350,8 @@ impl LiveRuntime {
                 tb.payload.source.as_str(),
                 "manual" | "manual_adjust" | "watch_microlabel" | "inference_accepted" | "widget"
             )
-            && now - tb.payload.start_ms < 600_000
-            && !(has_concrete_signal && scored.confidence >= 0.88)
+            && now - tb.payload.start_ms < 300_000
+            && !(has_concrete_signal && scored.confidence >= 0.80)
         {
             return false;
         }

@@ -108,7 +108,7 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
     }
 
     private fun renderTimelineOverlay(snap: WatchFaceSnapshot): Bitmap {
-        val size = 280
+        val size = 300
         val scale = size / 450f
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
@@ -131,53 +131,59 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
 
         paint.color = palette.accentDim
         paint.alpha = if (palette.isLight) 75 else 110
-        canvas.drawCircle(c, c, 146f * scale, paint)
+        canvas.drawCircle(c, c, 136f * scale, paint)
 
         // Inner guilloche chapter ring synced to palette border
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 1.6f * scale
+        paint.strokeWidth = 1.5f * scale
         paint.color = palette.border2
         paint.alpha = if (palette.isLight) 160 else 190
-        canvas.drawCircle(c, c, 146f * scale, paint)
+        canvas.drawCircle(c, c, 136f * scale, paint)
+
+        // Subtle numeral-to-timeline separator ring
+        paint.strokeWidth = 1.1f * scale
+        paint.color = palette.border2
+        paint.alpha = if (palette.isLight) 135 else 155
+        canvas.drawCircle(c, c, 171f * scale, paint)
 
         // Outer theme bezel accent ring
-        paint.strokeWidth = 3.2f * scale
+        paint.strokeWidth = 3.0f * scale
         paint.color = palette.accent
         paint.alpha = if (palette.isLight) 215 else 170
-        canvas.drawCircle(c, c, c - 3.2f * scale, paint)
+        canvas.drawCircle(c, c, c - 3.0f * scale, paint)
 
-        // Concentric double-lap 12h rings scaled cleanly for 450x450 dial coordinates:
-        // Inner AM (00:00..12:00) radius 163*scale, Outer PM (12:00..24:00) radius 178*scale
-        val amR = 163f * scale
-        val pmR = 178f * scale
+        // Concentric double-lap 12h rings cleanly inside the Roman numeral ring:
+        // Inner AM (00:00..12:00) radius 148*scale, Outer PM (12:00..24:00) radius 161*scale
+        val amR = 148f * scale
+        val pmR = 161f * scale
         val amRect = RectF(c - amR, c - amR, c + amR, c + amR)
         val pmRect = RectF(c - pmR, c - pmR, c + pmR, c + pmR)
 
         // Subtle AM/PM track grooves
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 9f * scale
+        paint.strokeWidth = 8.5f * scale
         paint.color = palette.surface2
         paint.alpha = if (palette.isLight) 205 else 160
         canvas.drawCircle(c, c, amR, paint)
         canvas.drawCircle(c, c, pmR, paint)
 
-        // 60 minute ticks + 12 themed hour indices around outer dial chapter ring
+        // 60 minute marks + 12 cardinal/hour marks around outer dial bezel
         for (idx in 0 until 60) {
             val isHour = idx % 5 == 0
             val isCardinal = idx % 15 == 0
             val angleRad = Math.toRadians(-90.0 + idx * 6.0)
-            val outer = (if (isHour) 216f else 214f) * scale
-            val inner = (if (isCardinal) 195f else if (isHour) 199f else 206f) * scale
-            paint.strokeWidth = (if (isCardinal) 3.4f else if (isHour) 2.2f else 1.2f) * scale
+            val outer = (if (isCardinal) 217f else if (isHour) 216f else 215f) * scale
+            val inner = (if (isCardinal) 200f else if (isHour) 203f else 208f) * scale
+            paint.strokeWidth = (if (isCardinal) 3.2f else if (isHour) 2.1f else 1.1f) * scale
             paint.color = when {
                 isCardinal -> palette.accent
                 isHour -> palette.text
                 else -> palette.text2
             }
             paint.alpha = when {
-                isCardinal -> 240
-                isHour -> 210
-                else -> 125
+                isCardinal -> 245
+                isHour -> 220
+                else -> 130
             }
             canvas.drawLine(
                 c + inner * cos(angleRad).toFloat(),
@@ -186,6 +192,30 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
                 c + outer * sin(angleRad).toFloat(),
                 paint
             )
+        }
+
+        // Classical serif Roman numerals positioned inside the chapter marks (r=185*scale)
+        val romanNumerals = arrayOf(
+            "XII", "I", "II", "III", "IV", "V",
+            "VI", "VII", "VIII", "IX", "X", "XI"
+        )
+        val romanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+        }
+        val romanRadius = 185f * scale
+        for (hour in 0 until 12) {
+            val isCardinal = hour % 3 == 0
+            val angleRad = Math.toRadians(-90.0 + hour * 30.0)
+            val nx = c + romanRadius * cos(angleRad).toFloat()
+            val ny = c + romanRadius * sin(angleRad).toFloat()
+            romanPaint.textSize = (if (isCardinal) 15.5f else 12.5f) * scale
+            romanPaint.color = if (isCardinal) palette.accentText else palette.text
+            romanPaint.alpha = if (isCardinal) 250 else 218
+            val fm = romanPaint.fontMetrics
+            val baselineY = ny - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(romanNumerals[hour], nx, baselineY, romanPaint)
         }
 
         // High-contrast backing surfaces for WFF text slots (so light themes remain crisp behind bright WFF text)

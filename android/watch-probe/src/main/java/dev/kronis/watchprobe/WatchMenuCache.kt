@@ -247,6 +247,15 @@ object WatchMenuCache {
             .apply()
     }
 
+    fun setPendingSyncCount(context: Context, count: Int) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val ed = prefs.edit().putInt(KEY_PENDING_SYNC_COUNT, count.coerceAtLeast(0))
+        if (count <= 0) {
+            ed.putLong(KEY_LOCAL_SWITCH_TS_MS, 0L)
+        }
+        ed.apply()
+    }
+
     private fun cleanJsonStr(obj: JSONObject?, key: String): String {
         if (obj == null || obj.isNull(key)) return ""
         val raw = obj.optString(key, "").trim()

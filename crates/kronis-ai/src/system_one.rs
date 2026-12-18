@@ -351,17 +351,23 @@ pub fn score_decision_candidates_with_rules(
             match merged.get_mut(&key) {
                 Some(existing) => {
                     // Preserve strong concrete foreground signals (IDE, PDF, workout, microscopy)
-                    // so a noisy Laya distribution cannot wipe out concrete sensor rules.
-                    let concrete_rule = existing.confidence >= 0.78
+                    // and reward agreement between Laya + Stage-1/Rules instead of suppressing them.
+                    let concrete_rule = existing.confidence >= 0.62
                         && existing.evidence.iter().any(|e| {
                             e.starts_with("app:")
                                 || e.starts_with("tool:")
                                 || e.starts_with("motion:high")
                                 || e.starts_with("motion:walking")
                         });
-                    let blended = (prob * 0.78 + existing.confidence * 0.22).clamp(0.0, 0.99);
+                    let blended = (prob * 0.68 + existing.confidence * 0.32).clamp(0.0, 0.99);
                     existing.confidence = if concrete_rule {
-                        blended.max(existing.confidence * 0.85)
+                        if prob >= 0.35 {
+                            (existing.confidence.max(prob) + 0.04).min(0.97)
+                        } else {
+                            blended.max(existing.confidence * 0.88)
+                        }
+                    } else if prob >= 0.35 && existing.confidence >= 0.35 {
+                        (blended + 0.05).clamp(existing.confidence * 0.90, 0.97)
                     } else {
                         blended
                     };

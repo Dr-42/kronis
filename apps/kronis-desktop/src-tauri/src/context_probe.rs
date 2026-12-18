@@ -128,13 +128,51 @@ async fn detect_desktop_active_app() -> Option<String> {
             let lower = comm.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
-                "steam" | "steamwebhelper" | "kronis-daemon" | "plasmashell" | "kwin_wayland"
-            ) {
+                "ps" | "steam"
+                    | "steamwebhelper"
+                    | "kronis"
+                    | "kronis-daemon"
+                    | "kronis-desktop"
+                    | "plasmashell"
+                    | "kwin_wayland"
+                    | "kwin_x11"
+                    | "pipewire"
+                    | "pipewire-pulse"
+                    | "wireplumber"
+                    | "pulseaudio"
+                    | "systemd"
+                    | "dbus-daemon"
+                    | "dbus-broker"
+                    | "kded6"
+                    | "ksystemstats"
+                    | "xwaylandvideobridge"
+                    | "xdg-desktop-portal"
+                    | "xdg-desktop-portal-kde"
+                    | "language_server"
+            ) || lower.starts_with("kworker")
+                || lower.starts_with("irq/")
+            {
                 continue;
             }
             let cat = categorize_app_signal(&lower);
             if cat != "desktop_app" {
                 return Some(cat);
+            }
+            if cpu >= 2.5 {
+                let clean: String = lower
+                    .chars()
+                    .take(24)
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                            ch
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
             }
         }
     }

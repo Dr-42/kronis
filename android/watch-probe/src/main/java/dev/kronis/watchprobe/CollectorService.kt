@@ -61,7 +61,8 @@ class CollectorService : Service(), SensorEventListener {
         private const val SENSOR_FIFO_LOW_US = 120_000_000 // 2m FIFO for passive step counter
         private const val STAGING_FLUSH_THRESHOLD = 128
         private const val PRIORITY_GRACE_MS = 8_000L
-        private const val MAX_BATCH_SIZE = 2_000
+        private const val MAX_BATCH_SIZE = 500
+        private const val MAX_BATCHES_PER_FLUSH = 16
 
         private const val TYPE_SIGNIFICANT_MOTION = 17
 
@@ -298,7 +299,7 @@ class CollectorService : Service(), SensorEventListener {
                     put("target_node_id", infId)
                     put("is_negative", !accept)
                 }
-                enqueueEvent(ev)
+                logBuffer.appendPriorityEvent(ev)
                 flushHandler?.post { dumpAndResetLog() }
             }
             return START_STICKY
@@ -691,7 +692,22 @@ class CollectorService : Service(), SensorEventListener {
         } catch (_: Exception) {
         }
         try {
-            while (true) {
+            // 1. Flush interactive 1-tap switches & AI verdicts FIRST so IMU backlog never delays switches.
+            val prio = logBuffer.readPriorityBatch(100)
+            if (prio.events.isNotEmpty()) {
+                val prioAck = HubSender.sendEventsWithAck(config, prio.events, this)
+                if (!prioAck.ok) {
+                    WatchMenuCache.setPendingSyncCount(this, logBuffer.priorityCount())
+                    return false
+                }
+                logBuffer.consumePriorityLines(prio.linesRead)
+                WatchMenuCache.setPendingSyncCount(this, logBuffer.priorityCount())
+                anyOk = true
+                latestAlert = prioAck.alertJson
+            }
+
+            var imuBatchesSent = 0
+            while (imuBatchesSent < MAX_BATCHES_PER_FLUSH) {
                 val slice = logBuffer.readHeadBatch(MAX_BATCH_SIZE)
                 if (slice.linesRead == 0 || slice.events.isEmpty()) {
                     if (slice.linesRead > 0) {
@@ -732,6 +748,7 @@ class CollectorService : Service(), SensorEventListener {
                     return false
                 }
                 logBuffer.consumeHeadLines(slice.linesRead)
+                imuBatchesSent += 1
                 anyOk = true
                 latestAlert = ack.alertJson
             }
