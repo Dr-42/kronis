@@ -53,11 +53,27 @@ class KronisDaemonService : Service() {
         @Volatile
         private var nativeLoaded: Boolean = false
 
+        @Volatile
+        private var uiForeground: Boolean = false
+
+        @Volatile
+        private var activeInstance: KronisDaemonService? = null
+
         @JvmStatic
         external fun nativeStartDaemon(dataDir: String): Boolean
 
         @JvmStatic
-        external fun nativeSetPowerState(screenOn: Boolean, wifiConnected: Boolean)
+        external fun nativeSetPowerState(
+            screenOn: Boolean,
+            wifiConnected: Boolean,
+            uiForeground: Boolean
+        )
+
+        fun setUiForeground(foreground: Boolean) {
+            if (uiForeground == foreground) return
+            uiForeground = foreground
+            activeInstance?.pushNativePowerState()
+        }
 
         fun ensureStarted(context: Context) {
             val intent = Intent(context.applicationContext, KronisDaemonService::class.java)
@@ -101,6 +117,10 @@ class KronisDaemonService : Service() {
     private var screenInteractive: Boolean = true
     @Volatile
     private var wifiConnected: Boolean = true
+    @Volatile
+    private var lastPushedStateMask: Int = -1
+    @Volatile
+    private var lastPollEpochMs: Long = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -110,7 +130,11 @@ class KronisDaemonService : Service() {
             screenInteractive = interactive
             pushNativePowerState()
             if (interactive) {
-                scheduleImmediatePoll(300L)
+                val now = System.currentTimeMillis()
+                val hasWidgets = KronisWidgetProvider.hasPlacedWidgets(applicationContext)
+                if ((hasWidgets || workoutActive) && now - lastPollEpochMs >= 8_000L) {
+                    scheduleImmediatePoll(300L)
+                }
             }
         }
     }
@@ -172,6 +196,7 @@ class KronisDaemonService : Service() {
 
         if (!isRunning) {
             isRunning = true
+            activeInstance = this
             updateInitialPowerState()
             registerPowerMonitors()
             startNativeDaemon()
@@ -236,8 +261,14 @@ class KronisDaemonService : Service() {
 
     private fun pushNativePowerState() {
         if (!nativeLoaded) return
+        val mask =
+            (if (screenInteractive) 1 else 0) or
+                (if (wifiConnected) 2 else 0) or
+                (if (uiForeground) 4 else 0)
+        if (mask == lastPushedStateMask) return
+        lastPushedStateMask = mask
         try {
-            nativeSetPowerState(screenInteractive, wifiConnected)
+            nativeSetPowerState(screenInteractive, wifiConnected, uiForeground)
         } catch (_: Throwable) {
         }
     }
@@ -292,13 +323,21 @@ class KronisDaemonService : Service() {
     private fun runAdaptivePollCycle() {
         if (!isRunning) return
         val appCtx = applicationContext
+        lastPollEpochMs = System.currentTimeMillis()
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val isScreenOn = pm?.isInteractive ?: screenInteractive
-        screenInteractive = isScreenOn
+        if (screenInteractive != isScreenOn) {
+            screenInteractive = isScreenOn
+            pushNativePowerState()
+        }
+        val hasWidgets = KronisWidgetProvider.hasPlacedWidgets(appCtx)
+        var statusRaw: String? = null
         try {
-            val endpoint = if (isScreenOn) "/status" else "/lite-status"
+            val useFullStatus = isScreenOn && hasWidgets
+            val endpoint = if (useFullStatus) "/status" else "/lite-status"
             val raw = KronisWidgetProvider.httpCall("GET", endpoint)
             if (raw != null) {
+                if (useFullStatus) statusRaw = raw
                 val root = JSONObject(raw)
                 workoutActive = root.optBoolean("workout_active", false)
                 gpsTrackingEnabled = root.optBoolean("gps_tracking_enabled", true)
@@ -332,15 +371,20 @@ class KronisDaemonService : Service() {
                 }
             }
 
-            if (isScreenOn) {
-                KronisWidgetProvider.refreshAllWidgets(appCtx)
+            if (isScreenOn && hasWidgets) {
+                if (statusRaw != null) {
+                    KronisWidgetProvider.refreshWidgetsFromJson(appCtx, statusRaw)
+                } else {
+                    KronisWidgetProvider.refreshAllWidgets(appCtx)
+                }
             }
         } catch (_: Throwable) {
         }
         val nextDelayMs = when {
-            isScreenOn -> 25_000L
-            workoutActive && gpsTrackingEnabled -> 15_000L
-            else -> 180_000L
+            isScreenOn && hasWidgets -> 60_000L
+            isScreenOn -> 120_000L
+            workoutActive && gpsTrackingEnabled -> 20_000L
+            else -> 600_000L
         }
         if (isRunning) {
             widgetRefreshFuture = scheduler.schedule({
@@ -446,6 +490,9 @@ class KronisDaemonService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: Throwable) {

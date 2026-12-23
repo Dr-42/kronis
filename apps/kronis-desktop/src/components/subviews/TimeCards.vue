@@ -112,7 +112,9 @@ export default defineComponent({
   mounted() {
     window.addEventListener('click', this.closeContextMenu);
     this.timerId = window.setInterval(() => {
-      this.nowMs = Date.now();
+      if (!document.hidden && this.blocks.some((b) => !b.payload.end_ms)) {
+        this.nowMs = Date.now();
+      }
     }, 1000);
   },
   beforeUnmount() {

@@ -49,8 +49,21 @@ class KronisWidgetProvider : AppWidgetProvider() {
         @Volatile
         private var cachedAppContext: Context? = null
 
+        @Volatile
+        private var lastRenderSignature: String? = null
+
         fun initContext(context: Context) {
             cachedAppContext = context.applicationContext
+        }
+
+        fun hasPlacedWidgets(context: Context): Boolean {
+            return try {
+                val appContext = context.applicationContext
+                val manager = AppWidgetManager.getInstance(appContext)
+                manager.getAppWidgetIds(ComponentName(appContext, KronisWidgetProvider::class.java)).isNotEmpty()
+            } catch (_: Throwable) {
+                false
+            }
         }
 
         fun getOrCreateInternalAuthSecret(context: Context): String {
@@ -96,10 +109,48 @@ class KronisWidgetProvider : AppWidgetProvider() {
             if (ids.isEmpty()) return
             executor.execute {
                 val state = fetchWidgetState(appContext)
-                for (id in ids) {
-                    val views = buildRemoteViews(appContext, state)
-                    manager.updateAppWidget(id, views)
-                }
+                renderIfChanged(appContext, manager, ids, state)
+            }
+        }
+
+        fun refreshWidgetsFromJson(context: Context, rawJson: String) {
+            val appContext = context.applicationContext
+            initContext(appContext)
+            val manager = AppWidgetManager.getInstance(appContext)
+            val ids = manager.getAppWidgetIds(ComponentName(appContext, KronisWidgetProvider::class.java))
+            if (ids.isEmpty()) return
+            executor.execute {
+                val state = parseJsonState(rawJson) ?: readOfflineSqliteFallback(appContext)
+                renderIfChanged(appContext, manager, ids, state)
+            }
+        }
+
+        private fun renderIfChanged(
+            appContext: Context,
+            manager: AppWidgetManager,
+            ids: IntArray,
+            state: WidgetState
+        ) {
+            val minuteBucket = state.nowMs / 60_000L
+            val sig = buildString {
+                append(state.online).append('|')
+                append(state.zone).append('|')
+                append(state.priorityDevice).append('|')
+                append(state.hrBpm?.toInt()).append('|')
+                append(state.activeBlock?.activityType).append('|')
+                append(state.activeBlock?.startMs).append('|')
+                append(state.pendingAlert?.inferenceId).append('|')
+                append(state.arcSegments.size).append('|')
+                append(state.dailySteps).append('|')
+                append(state.dailyKcal.toInt()).append('|')
+                append(state.staticZone).append('|')
+                append(minuteBucket)
+            }
+            if (sig == lastRenderSignature) return
+            lastRenderSignature = sig
+            val views = buildRemoteViews(appContext, state)
+            for (id in ids) {
+                manager.updateAppWidget(id, views)
             }
         }
 

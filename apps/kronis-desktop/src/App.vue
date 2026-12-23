@@ -224,6 +224,7 @@ export default defineComponent({
       dismissedAlertId: '',
       alertBusy: false,
       lastPingMs: 0,
+      metaRefreshTimer: null as number | null,
       unlistenUpdated: null as UnlistenFn | null,
       unlistenAlert: null as UnlistenFn | null,
     };
@@ -333,6 +334,23 @@ export default defineComponent({
         this.dismissedAlertId = this.pendingAlert.inference_id;
       }
     },
+    scheduleRefreshMeta() {
+      if (document.hidden) return;
+      if (this.metaRefreshTimer !== null) {
+        window.clearTimeout(this.metaRefreshTimer);
+      }
+      this.metaRefreshTimer = window.setTimeout(() => {
+        this.metaRefreshTimer = null;
+        if (!document.hidden) {
+          void this.refreshMeta();
+        }
+      }, 300);
+    },
+    onVisibilityChange() {
+      if (!document.hidden && this.appUnlocked) {
+        this.scheduleRefreshMeta();
+      }
+    },
     onUserActivityPing() {
       if (!this.appUnlocked) return;
       const now = Date.now();
@@ -395,9 +413,10 @@ export default defineComponent({
     } catch {
       // Ignore if running on platform without plugin-notification permission prompt
     }
-    this.unlistenUpdated = await listen('kronis-updated', async () => {
-      await this.refreshMeta();
+    this.unlistenUpdated = await listen('kronis-updated', () => {
+      this.scheduleRefreshMeta();
     });
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
     this.unlistenAlert = await listen<BlockAlertDto | null>('kronis-block-alert', (ev) => {
       this.pendingAlert = ev.payload;
     });
@@ -434,6 +453,11 @@ export default defineComponent({
       this.unlistenAlert();
       this.unlistenAlert = null;
     }
+    if (this.metaRefreshTimer !== null) {
+      window.clearTimeout(this.metaRefreshTimer);
+      this.metaRefreshTimer = null;
+    }
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     window.removeEventListener('pointerdown', this.onUserActivityPing);
     window.removeEventListener('keydown', this.onUserActivityPing);
     window.removeEventListener('focus', this.onUserActivityPing);

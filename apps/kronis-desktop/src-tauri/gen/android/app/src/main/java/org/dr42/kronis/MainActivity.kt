@@ -67,12 +67,20 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
-    KronisWidgetProvider.refreshAllWidgets(this)
+    tauriWebView?.resumeTimers()
+    KronisDaemonService.setUiForeground(true)
+    if (KronisWidgetProvider.hasPlacedWidgets(this)) {
+      KronisWidgetProvider.refreshAllWidgets(this)
+    }
   }
 
   override fun onPause() {
+    KronisDaemonService.setUiForeground(false)
+    tauriWebView?.pauseTimers()
     super.onPause()
-    KronisWidgetProvider.refreshAllWidgets(this)
+    if (KronisWidgetProvider.hasPlacedWidgets(this)) {
+      KronisWidgetProvider.refreshAllWidgets(this)
+    }
   }
 
   private fun handleWidgetIntent(intent: Intent?) {

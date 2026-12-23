@@ -313,6 +313,7 @@ export default defineComponent({
       live: null as LiveTelemetryDto | null,
       aiRuntimeBackend: '',
       unlistenUpdated: null as UnlistenFn | null,
+      refreshTimer: null as number | null,
       lastMicroFeedback: '',
       activeModal: null as null | 'nextBlock' | 'addType' | 'split' | 'adjust',
       selectedBlock: null as TimeBlockRecord | null,
@@ -358,6 +359,23 @@ export default defineComponent({
         this.errorText = formatError(e);
       } finally {
         this.loading = false;
+      }
+    },
+    scheduleRefreshState() {
+      if (document.hidden) return;
+      if (this.refreshTimer !== null) {
+        window.clearTimeout(this.refreshTimer);
+      }
+      this.refreshTimer = window.setTimeout(() => {
+        this.refreshTimer = null;
+        if (!document.hidden) {
+          void this.refreshState();
+        }
+      }, 300);
+    },
+    onVisibilityChange() {
+      if (!document.hidden) {
+        this.scheduleRefreshState();
       }
     },
     async shiftDay(delta: number) {
@@ -581,11 +599,17 @@ export default defineComponent({
   },
   async mounted() {
     await this.refreshState();
-    this.unlistenUpdated = await listen('kronis-updated', async () => {
-      await this.refreshState();
+    this.unlistenUpdated = await listen('kronis-updated', () => {
+      this.scheduleRefreshState();
     });
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
   },
   beforeUnmount() {
+    if (this.refreshTimer !== null) {
+      window.clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     if (this.unlistenUpdated) {
       this.unlistenUpdated();
       this.unlistenUpdated = null;

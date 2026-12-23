@@ -20,8 +20,8 @@ pub use oauth::{
 };
 pub use protocol::{
     handle_sync_connection, pull_from_peer, read_frame, serve_sync, sync_bidirectional,
-    sync_bidirectional_shared, write_frame, SpaceRegistration, SyncMsg, SyncPullResult,
-    SyncServerState, MAX_SYNC_FRAME_BYTES,
+    sync_bidirectional_delta_shared, sync_bidirectional_shared, write_frame, SpaceRegistration,
+    SyncMsg, SyncPullResult, SyncServerState, MAX_SYNC_FRAME_BYTES,
 };
 pub use space::{
     authorize_peer_for_space, CapabilityRole, Device, Person, Space, SpaceCapability, SpaceKind,

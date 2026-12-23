@@ -342,14 +342,24 @@ pub async fn handle_sync_connection(
         reg.db.clone().unwrap_or_else(|| state.db.clone())
     };
 
-    let (changes, server_applied) = {
+    let (changes, server_applied, effective_since) = {
         let mut db = target_db.lock().await;
         let applied = match incoming_changes {
             Some(ref inc) if !inc.is_empty() => db.apply_crr_changes(inc)?,
             _ => 0,
         };
-        let out = db.extract_crr_changes(since_db_version)?;
-        (out, applied)
+        let cur_ver = db.db_version().unwrap_or(0);
+        let effective_since = if since_db_version > cur_ver {
+            0
+        } else {
+            since_db_version
+        };
+        let out = if effective_since >= cur_ver {
+            Vec::new()
+        } else {
+            db.extract_crr_changes(effective_since)?
+        };
+        (out, applied, effective_since)
     };
     if server_applied > 0 {
         state.notify.notify_one();
@@ -358,7 +368,7 @@ pub async fn handle_sync_connection(
         .iter()
         .map(|c| c.db_version)
         .max()
-        .unwrap_or(since_db_version);
+        .unwrap_or(effective_since);
 
     write_frame(
         &mut stream,
@@ -570,14 +580,49 @@ pub async fn sync_bidirectional_shared(
     db: &Arc<Mutex<KronisDb>>,
     expected_peer_pubkey: Option<&str>,
 ) -> Result<SyncPullResult> {
-    let local_changes = {
+    let (res, _) = sync_bidirectional_delta_shared(
+        addr,
+        space,
+        since_db_version,
+        0,
+        signing_key,
+        db,
+        expected_peer_pubkey,
+    )
+    .await?;
+    Ok(res)
+}
+
+/// Incremental deadlock-free bidirectional sync using both remote and local CRR watermarks.
+/// Returns the pull result and the local `db_version` snapshot captured before network I/O.
+pub async fn sync_bidirectional_delta_shared(
+    addr: SocketAddr,
+    space: &str,
+    since_remote_db_version: i64,
+    since_local_db_version: i64,
+    signing_key: &SigningKey,
+    db: &Arc<Mutex<KronisDb>>,
+    expected_peer_pubkey: Option<&str>,
+) -> Result<(SyncPullResult, i64)> {
+    let (local_changes, local_ver_before) = {
         let guard = db.lock().await;
-        guard.extract_crr_changes(0)?
+        let cur_ver = guard.db_version().unwrap_or(0);
+        let effective_local_since = if since_local_db_version > cur_ver {
+            0
+        } else {
+            since_local_db_version
+        };
+        let changes = if cur_ver > effective_local_since {
+            guard.extract_crr_changes(effective_local_since)?
+        } else {
+            Vec::new()
+        };
+        (changes, cur_ver)
     };
     let (peer_pubkey, changes, max_db_version) = send_push_over_network(
         addr,
         space,
-        since_db_version,
+        since_remote_db_version,
         signing_key,
         local_changes,
         expected_peer_pubkey,
@@ -590,11 +635,14 @@ pub async fn sync_bidirectional_shared(
         let mut guard = db.lock().await;
         guard.apply_crr_changes(&changes)?
     };
-    Ok(SyncPullResult {
-        applied_changes,
-        max_db_version,
-        peer_pubkey,
-    })
+    Ok((
+        SyncPullResult {
+            applied_changes,
+            max_db_version,
+            peer_pubkey,
+        },
+        local_ver_before,
+    ))
 }
 
 #[cfg(test)]
@@ -776,6 +824,33 @@ mod tests {
             .expect("get on A");
         assert!(mirrored_on_a.is_some());
         assert_eq!(mirrored_on_a.unwrap().payload["body"], "Slide deck B");
+
+        // Incremental delta sync with shared cursor reports 0 changes when idle
+        let db_b_shared = Arc::new(Mutex::new(db_b));
+        let (delta_res, ver_before) = sync_bidirectional_delta_shared(
+            addr,
+            "private",
+            res.max_db_version,
+            0,
+            &device2_key,
+            &db_b_shared,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("delta sync 1");
+        assert_eq!(delta_res.applied_changes, 0);
+        let (delta_res2, _) = sync_bidirectional_delta_shared(
+            addr,
+            "private",
+            delta_res.max_db_version,
+            ver_before,
+            &device2_key,
+            &db_b_shared,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("delta sync 2 idle");
+        assert_eq!(delta_res2.applied_changes, 0);
 
         server_handle.abort();
     }

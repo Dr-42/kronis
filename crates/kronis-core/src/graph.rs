@@ -537,8 +537,11 @@ impl KronisDb {
         if !self.crsqlite_loaded {
             return Err(KronisError::CrSqlite("crsqlite extension not loaded".into()));
         }
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let before_ver = self.db_version()?;
         let tx = self.conn.transaction()?;
-        let mut applied = 0usize;
         {
             let mut stmt = tx.prepare(
                 r#"INSERT INTO crsql_changes ("table", pk, cid, val, col_version, db_version, site_id, cl, seq)
@@ -578,11 +581,22 @@ impl KronisDb {
                     c.cl,
                     c.seq,
                 ])?;
-                applied += 1;
             }
         }
         tx.commit()?;
-        Ok(applied)
+        let after_ver = self.db_version()?;
+        if after_ver <= before_ver {
+            return Ok(0);
+        }
+        let won_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM crsql_changes WHERE db_version = ?1",
+                params![after_ver],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        Ok((won_count as usize).max(1))
     }
 
     fn row_to_node(row: &Row<'_>) -> rusqlite::Result<Node> {
@@ -760,6 +774,10 @@ mod tests {
 
         let applied = db_b.apply_crr_changes(&changes).expect("apply on B");
         assert_eq!(applied, changes.len());
+
+        // Re-applying identical CRR rows must report 0 net changes so idle sync never storms.
+        let noop_applied = db_b.apply_crr_changes(&changes).expect("idempotent re-apply");
+        assert_eq!(noop_applied, 0);
 
         let synced = db_b.get_node(&id).expect("get on B").expect("node synced");
         assert_eq!(synced.payload["title"], "Follicular neoplasm");

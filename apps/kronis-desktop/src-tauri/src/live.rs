@@ -25,7 +25,7 @@ use kronis_core::{
     MicroLabelPayload, Node, RoutePoint,
 };
 use kronis_sync::{
-    owner_handle_for_user_hash, pubkey_hex, serve_sync, sync_bidirectional_shared,
+    owner_handle_for_user_hash, pubkey_hex, serve_sync, sync_bidirectional_delta_shared,
     AccountRegistry, Space, SpaceKind, SyncServerState,
 };
 use kronis_telemetry_hub::{
@@ -57,21 +57,30 @@ use crate::{
 const ROLLING_WINDOW_CAP: usize = 6_000;
 const INFERENCE_DEDUP_MS: i64 = 60_000;
 const STATE_HEARTBEAT_MS: i64 = 180_000;
-const PRESENCE_WRITE_THROTTLE_MS: i64 = 8_000;
-const AI_HEARTBEAT_WRITE_THROTTLE_MS: i64 = 20_000;
-const AI_LEADER_TTL_MS: i64 = 65_000;
+const PRESENCE_WRITE_THROTTLE_MS: i64 = 15_000;
+const PRESENCE_IDLE_THROTTLE_MS: i64 = 60_000;
+const AI_HEARTBEAT_WRITE_THROTTLE_MS: i64 = 60_000;
+const ANDROID_HEARTBEAT_SCREEN_OFF_MS: i64 = 600_000;
+const AI_LEADER_TTL_MS: i64 = 120_000;
 const PRIORITY_GRACE_MS: i64 = 8_000;
-const AUTO_SYNC_INTERVAL_MS: i64 = 12_000;
-const ANDROID_SYNC_SCREEN_ON_MS: i64 = 60_000;
-const ANDROID_SYNC_SCREEN_OFF_MS: i64 = 300_000;
+const AUTO_SYNC_INTERVAL_MS: i64 = 20_000;
+const ANDROID_SYNC_FG_MS: i64 = 45_000;
+const ANDROID_SYNC_BG_MS: i64 = 180_000;
+const ANDROID_SYNC_SCREEN_OFF_MS: i64 = 600_000;
 
 static ANDROID_SCREEN_ON: AtomicBool = AtomicBool::new(true);
 static ANDROID_WIFI_CONNECTED: AtomicBool = AtomicBool::new(true);
+static ANDROID_UI_FOREGROUND: AtomicBool = AtomicBool::new(false);
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn set_android_power_state(screen_on: bool, wifi_connected: bool) -> bool {
+pub fn set_android_power_state(
+    screen_on: bool,
+    wifi_connected: bool,
+    ui_foreground: bool,
+) -> bool {
     let prev = ANDROID_SCREEN_ON.swap(screen_on, Ordering::Relaxed);
     ANDROID_WIFI_CONNECTED.store(wifi_connected, Ordering::Relaxed);
+    ANDROID_UI_FOREGROUND.store(ui_foreground, Ordering::Relaxed);
     prev
 }
 
@@ -309,6 +318,9 @@ pub struct LiveRuntime {
     last_peer_sync_ms: Mutex<i64>,
     peer_backoff_until_ms: Mutex<HashMap<String, i64>>,
     peer_fail_counts: Mutex<HashMap<String, u32>>,
+    sync_cursors: Mutex<HashMap<String, (i64, i64)>>,
+    last_hub_hint_json: Mutex<String>,
+    last_hub_hint_ms: Mutex<i64>,
     last_phone_gps_ms: Mutex<i64>,
     last_known_coord: Mutex<Option<(f64, f64, i64)>>,
     system_one_ready_cache: Mutex<(bool, i64)>,
@@ -332,6 +344,7 @@ impl LiveRuntime {
     ) -> Arc<Self> {
         let _ = crate::security::load_or_create_ipc_token(&data_dir);
         let initial_offsets = load_telemetry_offsets(&data_dir);
+        let initial_cursors = load_sync_cursors(&data_dir);
         let initial = LiveTelemetryDto {
             hub_addr,
             sync_addr: "0.0.0.0:11204".to_string(),
@@ -366,6 +379,9 @@ impl LiveRuntime {
             last_peer_sync_ms: Mutex::new(0),
             peer_backoff_until_ms: Mutex::new(HashMap::new()),
             peer_fail_counts: Mutex::new(HashMap::new()),
+            sync_cursors: Mutex::new(initial_cursors),
+            last_hub_hint_json: Mutex::new(String::new()),
+            last_hub_hint_ms: Mutex::new(0),
             last_phone_gps_ms: Mutex::new(0),
             last_known_coord: Mutex::new(None),
             system_one_ready_cache: Mutex::new((false, 0)),
@@ -389,6 +405,13 @@ impl LiveRuntime {
     }
 
     pub fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: &S) {
+        if cfg!(target_os = "android")
+            && event == "kronis-updated"
+            && (!ANDROID_SCREEN_ON.load(Ordering::Relaxed)
+                || !ANDROID_UI_FOREGROUND.load(Ordering::Relaxed))
+        {
+            return;
+        }
         if let Some(app) = self.clone_app_handle() {
             let _ = app.emit(event, payload.clone());
         }
@@ -465,9 +488,15 @@ impl LiveRuntime {
             return false;
         }
         let now = now_ms();
+        let cache_ttl_ms = if cfg!(target_os = "android") && !ANDROID_SCREEN_ON.load(Ordering::Relaxed)
+        {
+            300_000
+        } else {
+            30_000
+        };
         {
             let guard = self.system_one_ready_cache.lock().await;
-            if guard.1 > 0 && (now - guard.1) < 30_000 {
+            if guard.1 > 0 && (now - guard.1) < cache_ttl_ms {
                 return guard.0;
             }
         }
@@ -486,8 +515,18 @@ impl LiveRuntime {
                 .as_deref()
                 .map(str::trim)
                 .filter(|u| !u.is_empty() && u.starts_with("http"))
+                .filter(|u| {
+                    !cfg!(target_os = "android")
+                        || (!u.contains("127.0.0.1:8090") && !u.contains("localhost:8090"))
+                })
                 .map(str::to_string)
-                .or_else(default_system_one_url);
+                .or_else(|| {
+                    if cfg!(target_os = "android") {
+                        None
+                    } else {
+                        default_system_one_url()
+                    }
+                });
             if let Some(u) = base_url {
                 let health_url = u
                     .strip_suffix("/v1/systemone")
@@ -525,11 +564,28 @@ impl LiveRuntime {
     ) -> bool {
         let now = now_ms();
         if !force {
+            let throttle_ms = if cfg!(target_os = "android") && device_id == self.device_id {
+                if ANDROID_UI_FOREGROUND.load(Ordering::Relaxed) {
+                    60_000
+                } else {
+                    180_000
+                }
+            } else {
+                PRESENCE_IDLE_THROTTLE_MS
+            };
             let guard = self.presence_last_write_ms.lock().await;
             if let Some(&prev) = guard.get(device_id)
-                && now - prev < PRESENCE_WRITE_THROTTLE_MS {
-                    return false;
-                }
+                && now - prev < throttle_ms
+            {
+                return false;
+            }
+        } else if !cfg!(target_os = "android") {
+            let guard = self.presence_last_write_ms.lock().await;
+            if let Some(&prev) = guard.get(device_id)
+                && now - prev < PRESENCE_WRITE_THROTTLE_MS
+            {
+                return false;
+            }
         }
 
         let owner = self.owner.lock().await.clone();
@@ -675,8 +731,17 @@ impl LiveRuntime {
     async fn touch_ai_heartbeat_if_due(&self, force: bool) -> bool {
         let now = now_ms();
         if !force {
+            let throttle_ms = if cfg!(target_os = "android") {
+                if ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
+                    180_000
+                } else {
+                    ANDROID_HEARTBEAT_SCREEN_OFF_MS
+                }
+            } else {
+                AI_HEARTBEAT_WRITE_THROTTLE_MS
+            };
             let prev = *self.last_ai_heartbeat_ms.lock().await;
-            if now - prev < AI_HEARTBEAT_WRITE_THROTTLE_MS {
+            if now - prev < throttle_ms {
                 return false;
             }
         }
@@ -859,16 +924,38 @@ impl LiveRuntime {
             if !wifi_up && is_private_or_lan_addr(addr) {
                 continue;
             }
+            let (since_local, since_remote) = {
+                let cursors = self.sync_cursors.lock().await;
+                cursors
+                    .get(&format!("{trimmed}::{space}"))
+                    .copied()
+                    .unwrap_or((0, 0))
+            };
             let res = tokio::time::timeout(
                 Duration::from_secs(3),
-                sync_bidirectional_shared(addr, &space, 0, &self.signing_key, &self.db, None),
+                sync_bidirectional_delta_shared(
+                    addr,
+                    &space,
+                    since_remote,
+                    since_local,
+                    &self.signing_key,
+                    &self.db,
+                    None,
+                ),
             )
             .await;
             match res {
-                Ok(Ok(sync_res)) => {
+                Ok(Ok((sync_res, local_ver_before))) => {
                     applied_total += sync_res.applied_changes;
                     self.peer_fail_counts.lock().await.remove(trimmed);
                     self.peer_backoff_until_ms.lock().await.remove(trimmed);
+                    let next_cursor = (local_ver_before, sync_res.max_db_version);
+                    let cursor_key = format!("{trimmed}::{space}");
+                    let mut cursors = self.sync_cursors.lock().await;
+                    if cursors.get(&cursor_key).copied() != Some(next_cursor) {
+                        cursors.insert(cursor_key, next_cursor);
+                        save_sync_cursors(&self.data_dir, &cursors);
+                    }
                 }
                 Ok(Err(e)) => {
                     last_err = Some(format!("{trimmed}: {e}"));
@@ -992,18 +1079,24 @@ impl LiveRuntime {
             .await;
 
         let sync_interval = if cfg!(target_os = "android") {
-            if ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
-                ANDROID_SYNC_SCREEN_ON_MS
-            } else {
+            if !ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
                 ANDROID_SYNC_SCREEN_OFF_MS
+            } else if ANDROID_UI_FOREGROUND.load(Ordering::Relaxed) {
+                ANDROID_SYNC_FG_MS
+            } else {
+                ANDROID_SYNC_BG_MS
             }
         } else {
             AUTO_SYNC_INTERVAL_MS
         };
         let now = now_ms();
+        let sync_for_presence = presence_dirty
+            && (!cfg!(target_os = "android")
+                || ANDROID_UI_FOREGROUND.load(Ordering::Relaxed)
+                || ctx_changed);
         let should_sync = created_from_watch
             || updated_inference
-            || presence_dirty
+            || sync_for_presence
             || (now - *self.last_peer_sync_ms.lock().await >= sync_interval);
         let synced_changes = if should_sync {
             self.sync_peers_now().await
@@ -1012,7 +1105,19 @@ impl LiveRuntime {
         };
 
         let alert_changed = self.evaluate_priority_alert().await;
-        self.refresh_gps_hub_hint().await;
+        let hint_interval_ms = if cfg!(target_os = "android") { 120_000 } else { 30_000 };
+        let hint_due = {
+            let prev = *self.last_hub_hint_ms.lock().await;
+            now - prev >= hint_interval_ms
+        };
+        if created_from_watch
+            || updated_inference
+            || synced_changes > 0
+            || alert_changed
+            || hint_due
+        {
+            self.refresh_gps_hub_hint().await;
+        }
         let theme_changed = self.refresh_synced_theme().await;
 
         if batch_count > 0
@@ -1816,7 +1921,14 @@ impl LiveRuntime {
             watch_quick_picks,
             known_hub_hosts,
         };
-        let _ = write_hub_hint(&self.data_dir, &hint);
+        *self.last_hub_hint_ms.lock().await = now;
+        if let Ok(json) = serde_json::to_string(&hint) {
+            let mut prev = self.last_hub_hint_json.lock().await;
+            if *prev != json {
+                *prev = json;
+                let _ = write_hub_hint(&self.data_dir, &hint);
+            }
+        }
     }
 
     async fn update_status_from_event(&self, ev: &HubEvent) {
@@ -3044,7 +3156,10 @@ pub fn spawn_background_services(
                 let _ = merge_rt.evaluate_priority_alert().await;
                 let _ = merge_rt.refresh_synced_theme().await;
                 merge_rt.emit_event("kronis-updated", &now_ms());
-                forward_wake.notify_one();
+                // Avoid waking Android's worker loop on every inbound desktop peer sync.
+                if !cfg!(target_os = "android") {
+                    forward_wake.notify_one();
+                }
             }
         });
 
@@ -3088,10 +3203,12 @@ pub fn spawn_background_services(
         let _ = worker_rt.run_once(false).await;
         loop {
             let sleep_secs = if cfg!(target_os = "android") {
-                if ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
-                    20
+                if !ANDROID_SCREEN_ON.load(Ordering::Relaxed) {
+                    600
+                } else if ANDROID_UI_FOREGROUND.load(Ordering::Relaxed) {
+                    30
                 } else {
-                    120
+                    180
                 }
             } else {
                 6
@@ -3646,6 +3763,28 @@ fn save_telemetry_offsets(data_dir: &Path, offsets: &HashMap<PathBuf, u64>) {
     if let Ok(json) = serde_json::to_string(&serializable) {
         let dest = telemetry_offsets_path(data_dir);
         let tmp = data_dir.join(format!(".telemetry_offsets.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, dest);
+        }
+    }
+}
+
+fn sync_cursors_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("sync_cursors.json")
+}
+
+fn load_sync_cursors(data_dir: &Path) -> HashMap<String, (i64, i64)> {
+    let p = sync_cursors_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_sync_cursors(data_dir: &Path, cursors: &HashMap<String, (i64, i64)>) {
+    if let Ok(json) = serde_json::to_string(cursors) {
+        let dest = sync_cursors_path(data_dir);
+        let tmp = data_dir.join(format!(".sync_cursors.tmp.{}", std::process::id()));
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(tmp, dest);
         }

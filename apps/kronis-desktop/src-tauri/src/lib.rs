@@ -223,8 +223,13 @@ pub extern "system" fn Java_org_dr42_kronis_KronisDaemonService_nativeSetPowerSt
     _class: jni::objects::JClass,
     screen_on: jni::sys::jboolean,
     wifi_connected: jni::sys::jboolean,
+    ui_foreground: jni::sys::jboolean,
 ) {
-    let was_screen = crate::live::set_android_power_state(screen_on != 0, wifi_connected != 0);
+    let was_screen = crate::live::set_android_power_state(
+        screen_on != 0,
+        wifi_connected != 0,
+        ui_foreground != 0,
+    );
     if !was_screen
         && screen_on != 0
         && let Some(core) = SHARED_CORE.get()
