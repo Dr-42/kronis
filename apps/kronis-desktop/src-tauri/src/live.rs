@@ -1792,7 +1792,20 @@ impl LiveRuntime {
                 .collect();
             (health, blocks, colors, icons, icon_paths, theme, menu_mode, picks)
         };
-        let sun = cached_sun_hours_or_fallback();
+        let mut sun = cached_sun_hours_or_fallback();
+        #[cfg(not(target_os = "android"))]
+        if sun.source == "offline_fallback" {
+            static LAST_SUN_REFRESH_MS: std::sync::atomic::AtomicI64 =
+                std::sync::atomic::AtomicI64::new(0);
+            let prev = LAST_SUN_REFRESH_MS.load(Ordering::Relaxed);
+            if now - prev >= 6 * 3_600_000
+                && LAST_SUN_REFRESH_MS
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                sun = refresh_sun_cache().await;
+            }
+        }
         let sunrise_frac = ((sun.sunrise_ms - day_start_ms) as f64 / day_span).clamp(0.0, 1.0);
         let sunset_frac = ((sun.sunset_ms - day_start_ms) as f64 / day_span).clamp(0.0, 1.0);
 
@@ -3015,7 +3028,20 @@ impl LiveRuntime {
             })
             .collect();
 
-        let sun = cached_sun_hours_or_fallback();
+        let mut sun = cached_sun_hours_or_fallback();
+        #[cfg(not(target_os = "android"))]
+        if sun.source == "offline_fallback" {
+            static LAST_SUN_REFRESH_MS: std::sync::atomic::AtomicI64 =
+                std::sync::atomic::AtomicI64::new(0);
+            let prev = LAST_SUN_REFRESH_MS.load(Ordering::Relaxed);
+            if now - prev >= 6 * 3_600_000
+                && LAST_SUN_REFRESH_MS
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                sun = refresh_sun_cache().await;
+            }
+        }
         let day_span = (window_end_ms - window_start_ms).max(1) as f64;
         let sunrise_frac = ((sun.sunrise_ms - window_start_ms) as f64 / day_span).clamp(0.0, 1.0);
         let sunset_frac = ((sun.sunset_ms - window_start_ms) as f64 / day_span).clamp(0.0, 1.0);

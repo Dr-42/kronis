@@ -37,24 +37,24 @@
             </Complication>
         </ComplicationSlot>
 
-        <!-- Upper 12 o'clock Date (theme-synced KRONIS crest is rendered on the live dial slot) -->
-        <PartText x="125" y="118" width="200" height="26" alpha="250">
+        <!-- Upper 12 o'clock Date strictly inside inner chapter ring (topRect x=144..306, y=104..148) -->
+        <PartText x="148" y="122" width="154" height="24" alpha="250">
             <Variant mode="AMBIENT" target="alpha" value="145" />
             <Localization calendar="GREGORIAN" locales="en_US" />
             <Text align="CENTER" ellipsis="FALSE">
-                <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" slant="NORMAL" color="#ffe2e8f0">
+                <Font family="SYNC_TO_DEVICE" size="18" weight="BOLD" slant="NORMAL" color="#ffe2e8f0">
                     <Template>%s<Parameter expression="icuText(&quot;EEE d MMM&quot;)" /></Template>
                 </Font>
             </Text>
         </PartText>
 
-        <!-- 9 o'clock subdial (center 105, 225): Stable non-flickering Heart Rate (Complication Slot 4) -->
+        <!-- 9 o'clock subdial (center 127, 214, r=38): Stable non-flickering Heart Rate (Complication Slot 4) -->
         <ComplicationSlot
             slotId="4"
-            x="59"
-            y="179"
-            width="92"
-            height="92"
+            x="89"
+            y="176"
+            width="76"
+            height="76"
             supportedTypes="SHORT_TEXT EMPTY"
             isCustomizable="TRUE">
 
@@ -64,10 +64,10 @@
                 defaultSystemProvider="HEART_RATE"
                 defaultSystemProviderType="SHORT_TEXT" />
 
-            <BoundingOval x="0" y="0" width="92" height="92" />
+            <BoundingOval x="0" y="0" width="76" height="76" />
 
             <Complication type="SHORT_TEXT">
-                <PartText x="6" y="17" width="80" height="18" alpha="240">
+                <PartText x="4" y="13" width="68" height="17" alpha="245">
                     <Variant mode="AMBIENT" target="alpha" value="0" />
                     <Text align="CENTER" ellipsis="TRUE">
                         <Font family="SYNC_TO_DEVICE" size="13" weight="BOLD" slant="NORMAL" color="#fffb7185">
@@ -75,10 +75,10 @@
                         </Font>
                     </Text>
                 </PartText>
-                <PartText x="6" y="38" width="80" height="34" alpha="255">
+                <PartText x="4" y="31" width="68" height="32" alpha="255">
                     <Variant mode="AMBIENT" target="alpha" value="150" />
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="26" weight="BOLD" slant="NORMAL" color="#fff8fafc">
+                        <Font family="SYNC_TO_DEVICE" size="25" weight="BOLD" slant="NORMAL" color="#fff8fafc">
                             <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
                         </Font>
                     </Text>
@@ -86,61 +86,29 @@
             </Complication>
         </ComplicationSlot>
 
-        <!-- 3 o'clock subdial (center 345, 225): Kronis Energy & Zone (Complication Slot 2) -->
-        <ComplicationSlot
-            slotId="2"
-            x="299"
-            y="179"
-            width="92"
-            height="92"
-            supportedTypes="SHORT_TEXT RANGED_VALUE EMPTY"
-            isCustomizable="TRUE">
+        <!-- 3 o'clock subdial (center 323, 214, r=38): Crisp live Steps readout strictly inside chapter ring -->
+        <PartText x="289" y="189" width="68" height="17" alpha="245">
+            <Variant mode="AMBIENT" target="alpha" value="0" />
+            <Text align="CENTER" ellipsis="FALSE">
+                <Font family="SYNC_TO_DEVICE" size="12" weight="BOLD" slant="NORMAL" color="#fff59e0b">STEPS</Font>
+            </Text>
+        </PartText>
+        <PartText x="288" y="207" width="70" height="32" alpha="255">
+            <Variant mode="AMBIENT" target="alpha" value="150" />
+            <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="22" weight="BOLD" slant="NORMAL" color="#fff8fafc">
+                    <Template>%s<Parameter expression="[STEP_COUNT]" /></Template>
+                </Font>
+            </Text>
+        </PartText>
 
-            <DefaultProviderPolicy
-                primaryProvider="dev.kronis.watchprobe/dev.kronis.watchprobe.KronisFitnessComplicationService"
-                primaryProviderType="SHORT_TEXT"
-                defaultSystemProvider="WATCH_BATTERY"
-                defaultSystemProviderType="SHORT_TEXT" />
-
-            <BoundingOval x="0" y="0" width="92" height="92" />
-
-            <Complication type="SHORT_TEXT">
-                <PartText x="6" y="17" width="80" height="18" alpha="240">
-                    <Variant mode="AMBIENT" target="alpha" value="0" />
-                    <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="13" weight="BOLD" slant="NORMAL" color="#fff59e0b">
-                            <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
-                        </Font>
-                    </Text>
-                </PartText>
-                <PartText x="6" y="38" width="80" height="34" alpha="255">
-                    <Variant mode="AMBIENT" target="alpha" value="150" />
-                    <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="23" weight="BOLD" slant="NORMAL" color="#fff8fafc">
-                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
-                        </Font>
-                    </Text>
-                </PartText>
-            </Complication>
-
-            <Complication type="RANGED_VALUE">
-                <PartText x="6" y="32" width="80" height="30" alpha="255">
-                    <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="22" weight="BOLD" slant="NORMAL" color="#fff59e0b">
-                            <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
-                        </Font>
-                    </Text>
-                </PartText>
-            </Complication>
-        </ComplicationSlot>
-
-        <!-- 6 o'clock capsule (x=92..358, y=284..346): Kronis Active Block / AI Alert (Complication Slot 1) -->
+        <!-- 6 o'clock capsule (x=106..344, y=260..314): Kronis Active Block / AI Alert (Complication Slot 1) -->
         <ComplicationSlot
             slotId="1"
-            x="92"
-            y="284"
-            width="266"
-            height="62"
+            x="106"
+            y="260"
+            width="238"
+            height="54"
             supportedTypes="LONG_TEXT SHORT_TEXT EMPTY"
             isCustomizable="TRUE">
 
@@ -150,21 +118,21 @@
                 defaultSystemProvider="NEXT_EVENT"
                 defaultSystemProviderType="LONG_TEXT" />
 
-            <BoundingBox x="0" y="0" width="266" height="62" />
+            <BoundingBox x="0" y="0" width="238" height="54" />
 
             <Complication type="LONG_TEXT">
-                <PartText x="52" y="8" width="200" height="17" alpha="245">
+                <PartText x="48" y="6" width="178" height="16" alpha="245">
                     <Variant mode="AMBIENT" target="alpha" value="125" />
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="12" weight="BOLD" slant="NORMAL" color="#ff94a3b8">
+                        <Font family="SYNC_TO_DEVICE" size="11.5" weight="BOLD" slant="NORMAL" color="#ff94a3b8">
                             <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
                         </Font>
                     </Text>
                 </PartText>
-                <PartText x="52" y="27" width="200" height="28" alpha="255">
+                <PartText x="48" y="23" width="178" height="25" alpha="255">
                     <Variant mode="AMBIENT" target="alpha" value="185" />
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" slant="NORMAL" color="#fff8fafc">
+                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" slant="NORMAL" color="#fff8fafc">
                             <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
                         </Font>
                     </Text>
@@ -172,9 +140,9 @@
             </Complication>
 
             <Complication type="SHORT_TEXT">
-                <PartText x="52" y="17" width="200" height="28">
+                <PartText x="48" y="14" width="178" height="26">
                     <Text align="CENTER" ellipsis="TRUE">
-                        <Font family="SYNC_TO_DEVICE" size="19" weight="BOLD" slant="NORMAL" color="#fff8fafc">
+                        <Font family="SYNC_TO_DEVICE" size="18" weight="BOLD" slant="NORMAL" color="#fff8fafc">
                             <Template>%s · %s<Parameter expression="[COMPLICATION.TEXT]" /><Parameter expression="[COMPLICATION.TITLE]" /></Template>
                         </Font>
                     </Text>
@@ -182,12 +150,12 @@
             </Complication>
         </ComplicationSlot>
 
-        <!-- Larger bottom telemetry: Steps + Battery -->
-        <PartText x="105" y="354" width="240" height="24" alpha="240">
-            <Variant mode="AMBIENT" target="alpha" value="110" />
+        <!-- Clean, larger bottom Battery pill strictly inside chapter ring (x=148..302, y=322..354) -->
+        <PartText x="152" y="325" width="146" height="26" alpha="250">
+            <Variant mode="AMBIENT" target="alpha" value="125" />
             <Text align="CENTER" ellipsis="FALSE">
-                <Font family="SYNC_TO_DEVICE" size="16" weight="BOLD" slant="NORMAL" color="#ff94a3b8">
-                    <Template>%s ST · ⚡%s%%<Parameter expression="[STEP_COUNT]" /><Parameter expression="[BATTERY_PERCENT]" /></Template>
+                <Font family="SYNC_TO_DEVICE" size="20" weight="BOLD" slant="NORMAL" color="#ffe2e8f0">
+                    <Template>⚡ %s%%<Parameter expression="[BATTERY_PERCENT]" /></Template>
                 </Font>
             </Text>
         </PartText>

@@ -133,18 +133,18 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
         paint.alpha = if (palette.isLight) 75 else 110
         canvas.drawCircle(c, c, 136f * scale, paint)
 
-        // Inner guilloche chapter ring synced to palette border
+        // Inner guilloche chapter ring cleanly enclosing ALL internal dial elements (r=148)
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 1.5f * scale
+        paint.strokeWidth = 1.6f * scale
         paint.color = palette.border2
-        paint.alpha = if (palette.isLight) 160 else 190
-        canvas.drawCircle(c, c, 136f * scale, paint)
+        paint.alpha = if (palette.isLight) 170 else 200
+        canvas.drawCircle(c, c, 148f * scale, paint)
 
         // Subtle numeral-to-timeline separator ring
         paint.strokeWidth = 1.1f * scale
         paint.color = palette.border2
         paint.alpha = if (palette.isLight) 135 else 155
-        canvas.drawCircle(c, c, 171f * scale, paint)
+        canvas.drawCircle(c, c, 179f * scale, paint)
 
         // Outer theme bezel accent ring
         paint.strokeWidth = 3.0f * scale
@@ -152,16 +152,35 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
         paint.alpha = if (palette.isLight) 215 else 170
         canvas.drawCircle(c, c, c - 3.0f * scale, paint)
 
-        // Concentric double-lap 12h rings cleanly inside the Roman numeral ring:
-        // Inner AM (00:00..12:00) radius 148*scale, Outer PM (12:00..24:00) radius 161*scale
-        val amR = 148f * scale
-        val pmR = 161f * scale
+        // Solar horizon ring (r=177) wired to sunriseFrac / sunsetFrac:
+        // Warm amber daylight arc between sunrise & sunset, subtle indigo night arc elsewhere
+        val solarR = 177f * scale
+        val solarRect = RectF(c - solarR, c - solarR, c + solarR, c + solarR)
+        val srFrac = snap.sunriseFrac.coerceIn(0f, 1f)
+        val ssFrac = snap.sunsetFrac.coerceIn(srFrac, 1f)
+        val srDeg12 = -90f + (srFrac * 720f) % 360f
+        val dayHours = ((ssFrac - srFrac) * 24f).coerceIn(0f, 24f)
+        val daySweep = (dayHours / 12f * 360f).coerceAtMost(359f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.6f * scale
+        paint.color = Color.parseColor("#6366F1")
+        paint.alpha = 90
+        canvas.drawCircle(c, c, solarR, paint)
+        paint.color = Color.parseColor("#F59E0B")
+        paint.alpha = 185
+        canvas.drawArc(solarRect, srDeg12, daySweep, false, paint)
+
+        // Concentric double-lap 12h rings cleanly outside the inner chapter ring (r=148)
+        // and inside the solar/numeral ring (r=179):
+        // Inner AM (00:00..12:00) radius 158*scale, Outer PM (12:00..24:00) radius 169*scale
+        val amR = 158f * scale
+        val pmR = 169f * scale
         val amRect = RectF(c - amR, c - amR, c + amR, c + amR)
         val pmRect = RectF(c - pmR, c - pmR, c + pmR, c + pmR)
 
         // Subtle AM/PM track grooves
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 8.5f * scale
+        paint.strokeWidth = 8.0f * scale
         paint.color = palette.surface2
         paint.alpha = if (palette.isLight) 205 else 160
         canvas.drawCircle(c, c, amR, paint)
@@ -172,8 +191,8 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             val isHour = idx % 5 == 0
             val isCardinal = idx % 15 == 0
             val angleRad = Math.toRadians(-90.0 + idx * 6.0)
-            val outer = (if (isCardinal) 217f else if (isHour) 216f else 215f) * scale
-            val inner = (if (isCardinal) 200f else if (isHour) 203f else 208f) * scale
+            val outer = (if (isCardinal) 220f else if (isHour) 219f else 218f) * scale
+            val inner = (if (isCardinal) 203f else if (isHour) 206f else 211f) * scale
             paint.strokeWidth = (if (isCardinal) 3.2f else if (isHour) 2.1f else 1.1f) * scale
             paint.color = when {
                 isCardinal -> palette.accent
@@ -194,7 +213,7 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             )
         }
 
-        // Classical serif Roman numerals positioned inside the chapter marks (r=185*scale)
+        // Classical serif Roman numerals positioned cleanly between ticks (r=203) and solar ring (r=179)
         val romanNumerals = arrayOf(
             "XII", "I", "II", "III", "IV", "V",
             "VI", "VII", "VIII", "IX", "X", "XI"
@@ -204,13 +223,13 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
         }
-        val romanRadius = 185f * scale
+        val romanRadius = 191f * scale
         for (hour in 0 until 12) {
             val isCardinal = hour % 3 == 0
             val angleRad = Math.toRadians(-90.0 + hour * 30.0)
             val nx = c + romanRadius * cos(angleRad).toFloat()
             val ny = c + romanRadius * sin(angleRad).toFloat()
-            romanPaint.textSize = (if (isCardinal) 15.5f else 12.5f) * scale
+            romanPaint.textSize = (if (isCardinal) 14.5f else 12.0f) * scale
             romanPaint.color = if (isCardinal) palette.accentText else palette.text
             romanPaint.alpha = if (isCardinal) 250 else 218
             val fm = romanPaint.fontMetrics
@@ -218,7 +237,7 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             canvas.drawText(romanNumerals[hour], nx, baselineY, romanPaint)
         }
 
-        // High-contrast backing surfaces for WFF text slots (so light themes remain crisp behind bright WFF text)
+        // High-contrast backing surfaces for WFF text slots (all strictly inside r <= 144)
         val cardFill = when (palette.id) {
             "paper" -> Color.parseColor("#211b17")
             "chalk" -> Color.parseColor("#162033")
@@ -226,55 +245,79 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
         }
         val cardStroke = palette.accent
 
-        // Upper 12h KRONIS crest pill + theme-synced KRONIS wordmark above WFF Date
-        val topRect = RectF(120f * scale, 91f * scale, 330f * scale, 148f * scale)
+        // Upper 12h KRONIS crest pill (x=144..306, y=104..148) above WFF Date
+        val topRect = RectF(144f * scale, 104f * scale, 306f * scale, 148f * scale)
         paint.style = Paint.Style.FILL
         paint.color = cardFill
-        paint.alpha = if (palette.isLight) 236 else 185
-        canvas.drawRoundRect(topRect, 14f * scale, 14f * scale, paint)
+        paint.alpha = if (palette.isLight) 236 else 195
+        canvas.drawRoundRect(topRect, 16f * scale, 16f * scale, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 1.6f * scale
         paint.color = cardStroke
         paint.alpha = 205
-        canvas.drawRoundRect(topRect, 14f * scale, 14f * scale, paint)
+        canvas.drawRoundRect(topRect, 16f * scale, 16f * scale, paint)
 
         val crestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = palette.accentText
             alpha = 250
-            textSize = 14.5f * scale
+            textSize = 12.0f * scale
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             letterSpacing = 0.14f
         }
-        canvas.drawText("KRONIS", c, 111f * scale, crestPaint)
+        canvas.drawText("KRONIS", c, 120f * scale, crestPaint)
 
-        // 9h Heart Rate subdial (cx=105, cy=225, r=45) & 3h Energy subdial (cx=345, cy=225, r=45)
-        for (cxSub in floatArrayOf(105f * scale, 345f * scale)) {
-            val cySub = 225f * scale
-            val subR = 45f * scale
+        // Sunrise & Sunset live readout row between top card and center pinion (y=166)
+        val srLabel = "↑${formatDayFracHm(srFrac)}"
+        val ssLabel = "↓${formatDayFracHm(ssFrac)}"
+        val sunPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            textSize = 13.0f * scale
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        sunPaint.color = Color.parseColor("#F59E0B")
+        sunPaint.alpha = 245
+        canvas.drawText(srLabel, c - 40f * scale, 166f * scale, sunPaint)
+        sunPaint.color = palette.text2
+        sunPaint.alpha = 180
+        canvas.drawText("·", c, 166f * scale, sunPaint)
+        sunPaint.color = Color.parseColor("#FB7185")
+        sunPaint.alpha = 245
+        canvas.drawText(ssLabel, c + 40f * scale, 166f * scale, sunPaint)
+
+        // 9h Heart Rate subdial (cx=127, cy=214, r=38) & 3h Steps subdial (cx=323, cy=214, r=38)
+        for (cxSub in floatArrayOf(127f * scale, 323f * scale)) {
+            val cySub = 214f * scale
+            val subR = 38f * scale
             paint.style = Paint.Style.FILL
             paint.color = cardFill
-            paint.alpha = if (palette.isLight) 236 else 210
+            paint.alpha = if (palette.isLight) 236 else 215
             canvas.drawCircle(cxSub, cySub, subR, paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 2.0f * scale
             paint.color = cardStroke
-            paint.alpha = 185
+            paint.alpha = 190
             canvas.drawCircle(cxSub, cySub, subR, paint)
         }
 
-        // 6h Active block capsule fill & bottom telemetry pill
-        val capRect = RectF(92f * scale, 284f * scale, 358f * scale, 346f * scale)
+        // 6h Active block capsule fill (x=106..344, y=260..314) & lower Battery pill (x=148..302, y=322..354)
+        val capRect = RectF(106f * scale, 260f * scale, 344f * scale, 314f * scale)
         paint.style = Paint.Style.FILL
         paint.color = cardFill
-        paint.alpha = if (palette.isLight) 238 else 215
-        canvas.drawRoundRect(capRect, 31f * scale, 31f * scale, paint)
+        paint.alpha = if (palette.isLight) 238 else 220
+        canvas.drawRoundRect(capRect, 27f * scale, 27f * scale, paint)
 
-        val botRect = RectF(100f * scale, 351f * scale, 350f * scale, 381f * scale)
+        val botRect = RectF(148f * scale, 322f * scale, 302f * scale, 354f * scale)
         paint.color = cardFill
-        paint.alpha = if (palette.isLight) 225 else 175
-        canvas.drawRoundRect(botRect, 15f * scale, 15f * scale, paint)
+        paint.alpha = if (palette.isLight) 232 else 200
+        canvas.drawRoundRect(botRect, 16f * scale, 16f * scale, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.5f * scale
+        paint.color = palette.border2
+        paint.alpha = 200
+        canvas.drawRoundRect(botRect, 16f * scale, 16f * scale, paint)
 
         paint.style = Paint.Style.STROKE
         paint.strokeCap = Paint.Cap.BUTT
@@ -329,28 +372,28 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             }
         }
 
-        // Sunrise amber & Sunset rose dots at true 12h lap positions
-        drawMarkerOn12hLap(canvas, paint, c, amR, pmR, snap.sunriseFrac, Color.parseColor("#F59E0B"), 4.2f * scale)
-        drawMarkerOn12hLap(canvas, paint, c, amR, pmR, snap.sunsetFrac, Color.parseColor("#FB7185"), 4.2f * scale)
+        // Sunrise amber & Sunset rose radial markers on true 12h lap positions (visible over task arcs)
+        drawSolarMarkerOn12hLap(canvas, paint, c, amR, pmR, solarR, srFrac, Color.parseColor("#F59E0B"), 5.0f * scale)
+        drawSolarMarkerOn12hLap(canvas, paint, c, amR, pmR, solarR, ssFrac, Color.parseColor("#FB7185"), 5.0f * scale)
 
         // Live NOW orb colored with the active task color on active AM/PM ring
-        drawMarkerOn12hLap(canvas, paint, c, amR, pmR, nowFrac, Color.parseColor("#FFFFFF"), 5.5f * scale, haloColor = activeCol)
+        drawMarkerOn12hLap(canvas, paint, c, amR, pmR, nowFrac, Color.parseColor("#FFFFFF"), 5.2f * scale, haloColor = activeCol)
 
-        // Dynamic task-colored glow rim + Material icon badge inside 6 o'clock capsule (x=92..358, y=284..346 @450px)
+        // Dynamic task-colored glow rim + Material icon badge inside 6 o'clock capsule (x=106..344, y=260..314 @450px)
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 3.2f * scale
+        paint.strokeWidth = 3.0f * scale
         paint.color = activeCol
         paint.alpha = 235
         canvas.drawRoundRect(
-            RectF(92f * scale, 284f * scale, 358f * scale, 346f * scale),
-            31f * scale,
-            31f * scale,
+            RectF(106f * scale, 260f * scale, 344f * scale, 314f * scale),
+            27f * scale,
+            27f * scale,
             paint
         )
 
-        val badgeCx = 120f * scale
-        val badgeCy = 315f * scale
-        val badgeR = 19f * scale
+        val badgeCx = 132f * scale
+        val badgeCy = 287f * scale
+        val badgeR = 17f * scale
         paint.style = Paint.Style.FILL
         paint.color = activeCol
         paint.alpha = 48
@@ -365,7 +408,7 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
             fallbackNameOrTitle = snap.activeTitle,
             cx = badgeCx,
             cy = badgeCy,
-            sizePx = 22f * scale,
+            sizePx = 20f * scale,
             color = activeCol,
             overridePath = snap.activeIconPath
         )
@@ -378,6 +421,56 @@ class KronisTimelineRingComplicationService : ComplicationDataSourceService() {
         canvas.drawCircle(c, c, 13f * scale, paint)
 
         return bmp
+    }
+
+    private fun drawSolarMarkerOn12hLap(
+        canvas: Canvas,
+        paint: Paint,
+        center: Float,
+        amR: Float,
+        pmR: Float,
+        solarR: Float,
+        dayFrac: Float,
+        fillColor: Int,
+        radius: Float
+    ) {
+        val f = dayFrac.coerceIn(0f, 1f)
+        val isPm = f >= 0.5f
+        val r = if (isPm) pmR else amR
+        val lapFrac = if (isPm) (f - 0.5f) / 0.5f else f / 0.5f
+        val rad = Math.toRadians((-90.0 + lapFrac * 360.0))
+        val cosA = cos(rad).toFloat()
+        val sinA = sin(rad).toFloat()
+
+        // Radial tick connecting AM/PM track to the outer solar horizon ring
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.0f
+        paint.color = fillColor
+        paint.alpha = 220
+        canvas.drawLine(
+            center + (r - 5f) * cosA,
+            center + (r - 5f) * sinA,
+            center + (solarR + 2f) * cosA,
+            center + (solarR + 2f) * sinA,
+            paint
+        )
+
+        val mx = center + r * cosA
+        val my = center + r * sinA
+        paint.style = Paint.Style.FILL
+        paint.color = Color.parseColor("#0D0F14")
+        paint.alpha = 230
+        canvas.drawCircle(mx, my, radius + 1.8f, paint)
+        paint.color = fillColor
+        paint.alpha = 255
+        canvas.drawCircle(mx, my, radius, paint)
+    }
+
+    private fun formatDayFracHm(dayFrac: Float): String {
+        val totalMin = (dayFrac.coerceIn(0f, 0.9999f) * 1440f).toInt()
+        val h = (totalMin / 60) % 24
+        val m = totalMin % 60
+        return String.format(java.util.Locale.US, "%02d:%02d", h, m)
     }
 
     private fun drawMarkerOn12hLap(
