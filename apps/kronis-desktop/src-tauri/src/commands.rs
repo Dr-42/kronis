@@ -553,7 +553,7 @@ pub async fn switch_timeblock(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(res)
@@ -590,7 +590,7 @@ pub async fn split_timeblock(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(SplitResultDto { before, after })
@@ -626,7 +626,7 @@ pub async fn adjust_timeblock(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(res)
@@ -1006,7 +1006,7 @@ pub async fn add_activity_type(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(ActivityTypeDto {
@@ -1164,7 +1164,7 @@ pub async fn update_activity_type(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(updated_dto)
@@ -1224,7 +1224,7 @@ pub async fn delete_activity_type(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(migrated_count)
@@ -1373,6 +1373,11 @@ pub async fn record_micro_label(
         (micro_id, switched_block)
     };
 
+    if state.daemon_managed {
+        nudge_daemon(&state.data_dir, "/reload").await;
+    } else {
+        state.live.request_immediate_sync();
+    }
     let _ = app.emit("kronis-updated", now_ms());
     Ok(MicroLabelResultDto {
         micro_label_id: micro_id,

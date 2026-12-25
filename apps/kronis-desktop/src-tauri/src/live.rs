@@ -316,6 +316,7 @@ pub struct LiveRuntime {
     alert_notified_os: Mutex<HashSet<String>>,
     active_linux_notifs: Mutex<HashMap<String, u32>>,
     last_peer_sync_ms: Mutex<i64>,
+    sync_now_requested: AtomicBool,
     peer_backoff_until_ms: Mutex<HashMap<String, i64>>,
     peer_fail_counts: Mutex<HashMap<String, u32>>,
     sync_cursors: Mutex<HashMap<String, (i64, i64)>>,
@@ -377,6 +378,7 @@ impl LiveRuntime {
             alert_notified_os: Mutex::new(HashSet::new()),
             active_linux_notifs: Mutex::new(HashMap::new()),
             last_peer_sync_ms: Mutex::new(0),
+            sync_now_requested: AtomicBool::new(false),
             peer_backoff_until_ms: Mutex::new(HashMap::new()),
             peer_fail_counts: Mutex::new(HashMap::new()),
             sync_cursors: Mutex::new(initial_cursors),
@@ -402,6 +404,11 @@ impl LiveRuntime {
 
     pub fn clone_app_handle(&self) -> Option<AppHandle> {
         self.app_handle.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn request_immediate_sync(&self) {
+        self.sync_now_requested.store(true, Ordering::Release);
+        self.wake_notify.notify_one();
     }
 
     pub fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: &S) {
@@ -1090,11 +1097,13 @@ impl LiveRuntime {
             AUTO_SYNC_INTERVAL_MS
         };
         let now = now_ms();
+        let manual_sync_requested = self.sync_now_requested.swap(false, Ordering::AcqRel);
         let sync_for_presence = presence_dirty
             && (!cfg!(target_os = "android")
                 || ANDROID_UI_FOREGROUND.load(Ordering::Relaxed)
                 || ctx_changed);
-        let should_sync = created_from_watch
+        let should_sync = manual_sync_requested
+            || created_from_watch
             || updated_inference
             || sync_for_presence
             || (now - *self.last_peer_sync_ms.lock().await >= sync_interval);
@@ -3442,7 +3451,7 @@ async fn handle_widget_http(
             let _ = runtime.evaluate_priority_alert().await;
             runtime.refresh_gps_hub_hint().await;
             let _ = runtime.refresh_synced_theme().await;
-            runtime.wake_notify.notify_one();
+            runtime.request_immediate_sync();
             let _ = write_http_json(&mut stream, 200, r#"{"ok":true}"#).await;
         }
         "/sync" => {
@@ -3662,7 +3671,7 @@ async fn handle_widget_http(
                     .await;
                 let _ = runtime.evaluate_priority_alert().await;
                 runtime.refresh_gps_hub_hint().await;
-                runtime.wake_notify.notify_one();
+                runtime.request_immediate_sync();
                 runtime.emit_event("kronis-updated", &now_ms());
             }
             let status = runtime.widget_status().await;
@@ -3695,7 +3704,7 @@ async fn handle_widget_http(
                         .await;
                     runtime.broadcast_alert_resolution().await;
                     runtime.refresh_gps_hub_hint().await;
-                    runtime.wake_notify.notify_one();
+                    runtime.request_immediate_sync();
                 }
             }
             let status = runtime.widget_status().await;

@@ -520,7 +520,7 @@ pub async fn save_theme(
     if state.daemon_managed {
         nudge_daemon(&state.data_dir, "/reload").await;
     } else {
-        state.live.wake_notify.notify_one();
+        state.live.request_immediate_sync();
     }
     Ok(())
 }
