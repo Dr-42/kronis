@@ -472,6 +472,25 @@ impl KronisDb {
                 keep_dirty = true;
                 merged_count += 1;
             } else {
+                // Enforce strict contiguity: close older unclosed or overlapping blocks
+                // left behind by concurrent offline CRDT switches.
+                if keep.payload.end_ms.is_none()
+                    || keep
+                        .payload
+                        .end_ms
+                        .is_some_and(|prev_end| prev_end > curr.payload.start_ms)
+                {
+                    if curr.payload.start_ms <= keep.payload.start_ms {
+                        self.tombstone_node(&keep.id, ts)?;
+                        merged_count += 1;
+                        keep_dirty = false;
+                        keep = curr;
+                        continue;
+                    }
+                    keep.payload.end_ms = Some(curr.payload.start_ms);
+                    keep_dirty = true;
+                    merged_count += 1;
+                }
                 if keep_dirty {
                     if let Some(mut node) = self.get_node(&keep.id)? {
                         node.updated_at = ts;
@@ -1068,5 +1087,55 @@ mod tests {
         assert_eq!(all[0].payload.activity_type, "chores");
         assert_eq!(all[0].payload.end_ms, Some(t2));
         assert_eq!(all[1].payload.activity_type, "focus");
+    }
+
+    #[test]
+    fn merge_closes_stale_open_and_overlapping_concurrent_blocks() {
+        let db = KronisDb::open_in_memory().expect("open");
+        let t0 = 1_798_000_000_000i64;
+        let t1 = t0 + 900_000;
+        let t2 = t1 + 1_800_000;
+        let t3 = t2 + 600_000;
+
+        // Simulate concurrent offline switches synced via CRDT leaving multiple open/overlapping blocks.
+        for (id, start_ms, end_ms, act) in [
+            ("b1", t0, None, "break.rest"),
+            ("b2", t1, Some(t3), "coding"),
+            ("b3", t2, None, "break.meal"),
+        ] {
+            let p = TimeBlockPayload {
+                start_ms,
+                end_ms,
+                activity_type: act.to_string(),
+                title: act.to_string(),
+                source: "manual".to_string(),
+                confidence: None,
+                evidence: vec![],
+            };
+            db.upsert_node(&Node {
+                id: id.to_string(),
+                kind: "TimeBlock".to_string(),
+                space: "private".to_string(),
+                owner: "u1".to_string(),
+                created_at: start_ms,
+                updated_at: start_ms,
+                deleted: false,
+                payload: serde_json::to_value(&p).expect("val"),
+            })
+            .expect("insert");
+        }
+
+        let repaired = db
+            .merge_adjacent_same_type_blocks("private", 60_000)
+            .expect("merge");
+        assert_eq!(repaired, 2);
+
+        let all = db
+            .query_timeblocks_overlapping(t0, t3 + 60_000, "private")
+            .expect("query");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].payload.end_ms, Some(t1));
+        assert_eq!(all[1].payload.end_ms, Some(t2));
+        assert_eq!(all[2].payload.end_ms, None);
     }
 }
