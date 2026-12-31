@@ -4,6 +4,7 @@ mod commands;
 mod context_probe;
 mod health_analytics;
 mod live;
+mod mdns;
 mod pairing;
 mod security;
 mod sun;

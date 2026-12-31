@@ -50,7 +50,8 @@ use crate::{
     theme::{
         default_system_one_url, detect_ai_tier_and_role, fallback_ai_tier_for_device,
         load_mesh_config_file, load_settings_file, resolve_effective_theme,
-        resolve_effective_watch_menu_mode, save_settings_file, StaticSafeZone,
+        resolve_effective_watch_menu_mode, save_mesh_config_file, save_settings_file,
+        MeshPeerDto, StaticSafeZone,
     },
 };
 
@@ -931,6 +932,8 @@ impl LiveRuntime {
             if !wifi_up && is_private_or_lan_addr(addr) {
                 continue;
             }
+            let stable_cursor_key = peer_cursor_key(&peer, &space);
+            let legacy_cursor_key = format!("{trimmed}::{space}");
             let (since_local, since_remote) = {
                 let db = self.db.lock().await;
                 let has_ghosts = db.has_partial_ghost_nodes(&space).unwrap_or(false);
@@ -940,7 +943,8 @@ impl LiveRuntime {
                 } else {
                     let cursors = self.sync_cursors.lock().await;
                     cursors
-                        .get(&format!("{trimmed}::{space}"))
+                        .get(&stable_cursor_key)
+                        .or_else(|| cursors.get(&legacy_cursor_key))
                         .copied()
                         .unwrap_or((0, 0))
                 }
@@ -954,7 +958,7 @@ impl LiveRuntime {
                     since_local,
                     &self.signing_key,
                     &self.db,
-                    None,
+                    peer.pubkey_hex.as_deref().filter(|s| !s.trim().is_empty()),
                 ),
             )
             .await;
@@ -963,11 +967,32 @@ impl LiveRuntime {
                     applied_total += sync_res.applied_changes;
                     self.peer_fail_counts.lock().await.remove(trimmed);
                     self.peer_backoff_until_ms.lock().await.remove(trimmed);
+                    let active_cursor_key = if peer
+                        .pubkey_hex
+                        .as_deref()
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+                        && !sync_res.peer_pubkey.trim().is_empty()
+                    {
+                        let _ = backfill_mesh_peer_pubkey(
+                            &self.data_dir,
+                            trimmed,
+                            &sync_res.peer_pubkey,
+                        );
+                        format!(
+                            "pk:{}::{space}",
+                            sync_res.peer_pubkey.trim().to_ascii_lowercase()
+                        )
+                    } else {
+                        stable_cursor_key
+                    };
                     let next_cursor = (local_ver_before, sync_res.max_db_version);
-                    let cursor_key = format!("{trimmed}::{space}");
                     let mut cursors = self.sync_cursors.lock().await;
-                    if cursors.get(&cursor_key).copied() != Some(next_cursor) {
-                        cursors.insert(cursor_key, next_cursor);
+                    let removed_legacy = active_cursor_key != legacy_cursor_key
+                        && cursors.remove(&legacy_cursor_key).is_some();
+                    if removed_legacy || cursors.get(&active_cursor_key).copied() != Some(next_cursor)
+                    {
+                        cursors.insert(active_cursor_key, next_cursor);
                         save_sync_cursors(&self.data_dir, &cursors);
                     }
                 }
@@ -3187,9 +3212,17 @@ pub fn spawn_background_services(
 
         let forward_wake = sync_rt.wake_notify.clone();
         let merge_rt = sync_rt.clone();
+        let observed_state = sync_state.clone();
         tokio::spawn(async move {
             loop {
                 server_notify.notified().await;
+                for (pk, observed_addr) in observed_state.observed_peer_addrs().await {
+                    let _ = update_mesh_peer_addr_by_pubkey(
+                        &merge_rt.data_dir,
+                        &pk,
+                        observed_addr,
+                    );
+                }
                 let space = merge_rt.space.lock().await.clone();
                 {
                     let db = merge_rt.db.lock().await;
@@ -3214,6 +3247,14 @@ pub fn spawn_background_services(
                     st.sync_error = None;
                 }
                 sync_rt.emit_event("kronis-updated", &now_ms());
+                crate::mdns::spawn_mdns_service(
+                    sync_rt.data_dir.clone(),
+                    pubkey_hex(&signing_key.verifying_key()),
+                    sync_rt.device_id.clone(),
+                    sync_rt.device_name.clone(),
+                    11204,
+                    sync_rt.wake_notify.clone(),
+                );
                 let _ = serve_sync(listener, sync_state).await;
             }
             Err(err) => {
@@ -3811,6 +3852,74 @@ fn save_telemetry_offsets(data_dir: &Path, offsets: &HashMap<PathBuf, u64>) {
     }
 }
 
+fn peer_cursor_key(peer: &MeshPeerDto, space: &str) -> String {
+    if let Some(pk) = peer.pubkey_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("pk:{}::{space}", pk.to_ascii_lowercase());
+    }
+    let id = peer.id.trim();
+    if !id.is_empty() {
+        return format!("id:{id}::{space}");
+    }
+    format!("{}::{space}", peer.addr.trim())
+}
+
+pub(crate) fn update_mesh_peer_addr_by_pubkey(
+    data_dir: &Path,
+    pubkey_hex: &str,
+    new_addr: std::net::SocketAddr,
+) -> bool {
+    if new_addr.ip().is_loopback() || new_addr.ip().is_unspecified() {
+        return false;
+    }
+    let target_pk = pubkey_hex.trim().to_ascii_lowercase();
+    if target_pk.is_empty() {
+        return false;
+    }
+    let mut cfg = load_mesh_config_file(data_dir);
+    let new_addr_str = new_addr.to_string();
+    let mut changed = false;
+    for peer in &mut cfg.peers {
+        let matches_pk = peer
+            .pubkey_hex
+            .as_deref()
+            .map(|k| k.trim().to_ascii_lowercase() == target_pk)
+            .unwrap_or(false);
+        if matches_pk && peer.addr.trim() != new_addr_str {
+            peer.addr = new_addr_str.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_mesh_config_file(data_dir, &cfg);
+    }
+    changed
+}
+
+fn backfill_mesh_peer_pubkey(data_dir: &Path, addr: &str, pubkey_hex: &str) -> bool {
+    let target_addr = addr.trim();
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    if target_addr.is_empty() || pk.is_empty() {
+        return false;
+    }
+    let mut cfg = load_mesh_config_file(data_dir);
+    let mut changed = false;
+    for peer in &mut cfg.peers {
+        let missing_pk = peer
+            .pubkey_hex
+            .as_deref()
+            .map(|k| k.trim().is_empty())
+            .unwrap_or(true);
+        if missing_pk && peer.addr.trim() == target_addr {
+            peer.pubkey_hex = Some(pk.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_mesh_config_file(data_dir, &cfg);
+    }
+    changed
+}
+
 fn sync_cursors_path(data_dir: &Path) -> PathBuf {
     data_dir.join("sync_cursors.json")
 }
@@ -4150,6 +4259,58 @@ mod tests {
         let watch_ml = mls.iter().find(|n| n.id.starts_with("ml:tel:")).unwrap();
         // Resolved actual activity label ("break.rest") instead of literal "Wrong label" or later "coding".
         assert_eq!(watch_ml.payload["label"], "break.rest");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_addr_learning_and_cursor_keying_survive_ip_shift() {
+        let dir = std::env::temp_dir().join(format!("kronis_peer_learn_{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let peer_pk = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let peer = MeshPeerDto {
+            id: "phone-1".to_string(),
+            label: "Nothing Phone".to_string(),
+            addr: "192.168.1.8:11204".to_string(),
+            added_at_ms: 1,
+            pubkey_hex: Some(peer_pk.to_string()),
+        };
+        let mut cfg = crate::theme::MeshConfigDto::default();
+        cfg.peers.push(peer.clone());
+        save_mesh_config_file(&dir, &cfg).unwrap();
+
+        // Cursor key is tied to pubkey, not IP.
+        let key_before = peer_cursor_key(&peer, "private");
+        assert_eq!(key_before, format!("pk:{peer_pk}::private"));
+
+        // Loopback & unknown pubkeys must be ignored.
+        assert!(!update_mesh_peer_addr_by_pubkey(
+            &dir,
+            peer_pk,
+            "127.0.0.1:11204".parse().unwrap()
+        ));
+        assert!(!update_mesh_peer_addr_by_pubkey(
+            &dir,
+            "deadbeef",
+            "192.168.1.42:11204".parse().unwrap()
+        ));
+
+        // Known peer on a new LAN IP updates cleanly and preserves cursor key.
+        assert!(update_mesh_peer_addr_by_pubkey(
+            &dir,
+            &peer_pk.to_ascii_uppercase(),
+            "192.168.1.42:11204".parse().unwrap()
+        ));
+        let updated = load_mesh_config_file(&dir);
+        assert_eq!(updated.peers[0].addr, "192.168.1.42:11204");
+        assert_eq!(peer_cursor_key(&updated.peers[0], "private"), key_before);
+
+        // No-op when address is unchanged.
+        assert!(!update_mesh_peer_addr_by_pubkey(
+            &dir,
+            peer_pk,
+            "192.168.1.42:11204".parse().unwrap()
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

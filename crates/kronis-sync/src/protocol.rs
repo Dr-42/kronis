@@ -16,6 +16,7 @@ use crate::space::{authorize_peer_for_space, CapabilityRole, Space, SpaceCapabil
 
 pub const MAX_SYNC_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_PREAUTH_FRAME_BYTES: usize = 16 * 1024; // 16 KiB
+pub const DEFAULT_SYNC_PORT: u16 = 11204;
 const MAX_CONCURRENT_SYNC_CONNS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,8 @@ pub enum SyncMsg {
         local_node_count: Option<usize>,
         #[serde(default)]
         needs_full_repair: bool,
+        #[serde(default)]
+        listen_port: Option<u16>,
     },
     SyncPush {
         space: String,
@@ -47,6 +50,8 @@ pub enum SyncMsg {
         local_node_count: Option<usize>,
         #[serde(default)]
         needs_full_repair: bool,
+        #[serde(default)]
+        listen_port: Option<u16>,
     },
     SyncChanges {
         changes: Vec<CrrChange>,
@@ -70,6 +75,8 @@ pub struct SyncServerState {
     pub db: Arc<Mutex<KronisDb>>,
     pub spaces: Arc<RwLock<HashMap<String, SpaceRegistration>>>,
     pub notify: Arc<Notify>,
+    /// Latest authenticated inbound reachable address per peer pubkey (lowercase hex).
+    pub observed_peers: Arc<RwLock<HashMap<String, SocketAddr>>>,
 }
 
 impl SyncServerState {
@@ -79,7 +86,13 @@ impl SyncServerState {
             db,
             spaces: Arc::new(RwLock::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
+            observed_peers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn observed_peer_addrs(&self) -> Vec<(String, SocketAddr)> {
+        let guard = self.observed_peers.read().await;
+        guard.iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
     pub async fn register_space(
@@ -255,51 +268,63 @@ pub async fn handle_sync_connection(
     };
 
     // Step 3: Receive SyncRequest / SyncPush and enforce Space authorization.
+    let remote_ip = stream.peer_addr().ok().map(|a| a.ip());
     let req = read_frame(&mut stream).await?;
-    let (space_id, since_db_version, peer_pubkey, incoming_changes, peer_node_count, peer_needs_repair) =
-        match req {
-            SyncMsg::SyncRequest {
-                space,
-                since_db_version,
-                peer_pubkey,
-                local_node_count,
-                needs_full_repair,
-            } => (
-                space,
-                since_db_version,
-                peer_pubkey,
-                None,
-                local_node_count,
-                needs_full_repair,
-            ),
-            SyncMsg::SyncPush {
-                space,
-                since_db_version,
-                peer_pubkey,
-                changes,
-                local_node_count,
-                needs_full_repair,
-            } => (
-                space,
-                since_db_version,
-                peer_pubkey,
-                Some(changes),
-                local_node_count,
-                needs_full_repair,
-            ),
-            _ => {
-                let _ = write_frame(
-                    &mut stream,
-                    &SyncMsg::Error {
-                        message: "expected SyncRequest or SyncPush".to_string(),
-                    },
-                )
-                .await;
-                return Err(SyncError::Protocol(
-                    "expected SyncRequest or SyncPush".into(),
-                ));
-            }
-        };
+    let (
+        space_id,
+        since_db_version,
+        peer_pubkey,
+        incoming_changes,
+        peer_node_count,
+        peer_needs_repair,
+        peer_listen_port,
+    ) = match req {
+        SyncMsg::SyncRequest {
+            space,
+            since_db_version,
+            peer_pubkey,
+            local_node_count,
+            needs_full_repair,
+            listen_port,
+        } => (
+            space,
+            since_db_version,
+            peer_pubkey,
+            None,
+            local_node_count,
+            needs_full_repair,
+            listen_port,
+        ),
+        SyncMsg::SyncPush {
+            space,
+            since_db_version,
+            peer_pubkey,
+            changes,
+            local_node_count,
+            needs_full_repair,
+            listen_port,
+        } => (
+            space,
+            since_db_version,
+            peer_pubkey,
+            Some(changes),
+            local_node_count,
+            needs_full_repair,
+            listen_port,
+        ),
+        _ => {
+            let _ = write_frame(
+                &mut stream,
+                &SyncMsg::Error {
+                    message: "expected SyncRequest or SyncPush".to_string(),
+                },
+            )
+            .await;
+            return Err(SyncError::Protocol(
+                "expected SyncRequest or SyncPush".into(),
+            ));
+        }
+    };
 
     if peer_pubkey != authed_peer_pubkey {
         let _ = write_frame(
@@ -369,6 +394,18 @@ pub async fn handle_sync_connection(
         reg.db.clone().unwrap_or_else(|| state.db.clone())
     };
 
+    let mut peer_addr_updated = false;
+    if let Some(ip) = remote_ip {
+        let port = peer_listen_port.filter(|&p| p > 0).unwrap_or(DEFAULT_SYNC_PORT);
+        let observed = SocketAddr::new(ip, port);
+        let key = authed_peer_pubkey.trim().to_ascii_lowercase();
+        let mut guard = state.observed_peers.write().await;
+        if guard.get(&key).copied() != Some(observed) {
+            guard.insert(key, observed);
+            peer_addr_updated = true;
+        }
+    }
+
     let (changes, server_applied, effective_since) = {
         let mut db = target_db.lock().await;
         let applied = match incoming_changes {
@@ -393,7 +430,7 @@ pub async fn handle_sync_connection(
         };
         (out, applied, effective_since)
     };
-    if server_applied > 0 {
+    if server_applied > 0 || peer_addr_updated {
         state.notify.notify_one();
     }
     let max_db_version = changes
@@ -532,6 +569,7 @@ pub async fn pull_from_peer(
             peer_pubkey: my_pubkey,
             local_node_count: db.count_active_nodes(space).ok(),
             needs_full_repair: db.has_partial_ghost_nodes(space).unwrap_or(false),
+            listen_port: Some(DEFAULT_SYNC_PORT),
         },
     )
     .await?;
@@ -562,6 +600,7 @@ async fn send_push_over_network(
             changes: local_changes,
             local_node_count,
             needs_full_repair,
+            listen_port: Some(DEFAULT_SYNC_PORT),
         },
     )
     .await?;
@@ -799,6 +838,7 @@ mod tests {
             )
             .await;
 
+        let server_state = state.clone();
         let server_db = state.db.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -812,6 +852,7 @@ mod tests {
             .expect_err("intruder must be rejected");
         assert!(matches!(err, SyncError::Unauthorized(_)), "got {err:?}");
         assert!(db_intruder.get_node(&node_id).expect("query").is_none());
+        assert!(server_state.observed_peer_addrs().await.is_empty());
 
         // Authorized peer syncs CRR deltas successfully
         let res = pull_from_peer(
@@ -826,6 +867,10 @@ mod tests {
         .expect("authorized sync");
         assert!(res.applied_changes > 0);
         assert!(res.max_db_version > 0);
+        let observed = server_state.observed_peer_addrs().await;
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0, device2_pk);
+        assert_eq!(observed[0].1.port(), DEFAULT_SYNC_PORT);
 
         let synced = db_b.get_node(&node_id).expect("get on B").expect("synced");
         assert_eq!(synced.payload["title"], "Papillary thyroid carcinoma");
