@@ -2,22 +2,32 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub const KRONIS_MDNS_SERVICE_TYPE: &str = "_kronis._tcp.local.";
+
+/// Extracts the normalized lowercase peer public key and optional device name from mDNS TXT pairs.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn extract_txt_value<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    key: &str,
+) -> Option<String> {
+    for (k, v) in entries {
+        if k.eq_ignore_ascii_case(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
 
 /// Extracts the normalized lowercase peer public key from mDNS TXT key/value pairs.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn extract_pubkey_from_txt<'a>(
     entries: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<String> {
-    for (k, v) in entries {
-        if k.eq_ignore_ascii_case("pk") {
-            let trimmed = v.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-    None
+    extract_txt_value(entries, "pk").map(|v| v.to_ascii_lowercase())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -71,12 +81,13 @@ pub fn spawn_mdns_service(
                     .iter()
                     .map(|p| (p.key(), p.val_str()))
                     .collect();
-                let Some(peer_pk) = extract_pubkey_from_txt(txt_pairs) else {
+                let Some(peer_pk) = extract_pubkey_from_txt(txt_pairs.iter().copied()) else {
                     continue;
                 };
                 if peer_pk == own_pk {
                     continue;
                 }
+                let peer_name = extract_txt_value(txt_pairs.iter().copied(), "name");
                 let port = info.get_port();
                 if port == 0 {
                     continue;
@@ -96,7 +107,12 @@ pub fn spawn_mdns_service(
                     continue;
                 };
                 let discovered = std::net::SocketAddr::new(ip, port);
-                if crate::live::update_mesh_peer_addr_by_pubkey(&data_dir, &peer_pk, discovered) {
+                if crate::live::upsert_trusted_mesh_peer(
+                    &data_dir,
+                    &peer_pk,
+                    discovered,
+                    peer_name.as_deref(),
+                ) {
                     wake_notify.notify_one();
                 }
             }

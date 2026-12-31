@@ -3868,6 +3868,15 @@ pub(crate) fn update_mesh_peer_addr_by_pubkey(
     pubkey_hex: &str,
     new_addr: std::net::SocketAddr,
 ) -> bool {
+    upsert_trusted_mesh_peer(data_dir, pubkey_hex, new_addr, None)
+}
+
+pub(crate) fn upsert_trusted_mesh_peer(
+    data_dir: &Path,
+    pubkey_hex: &str,
+    new_addr: std::net::SocketAddr,
+    label_opt: Option<&str>,
+) -> bool {
     if new_addr.ip().is_loopback() || new_addr.ip().is_unspecified() {
         return false;
     }
@@ -3875,8 +3884,16 @@ pub(crate) fn update_mesh_peer_addr_by_pubkey(
     if target_pk.is_empty() {
         return false;
     }
+    let label_clean = label_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut cfg = load_mesh_config_file(data_dir);
     let new_addr_str = new_addr.to_string();
+    let new_ip = new_addr.ip();
+
+    // 1. Exact pubkey match
+    let mut matched_pk = false;
     let mut changed = false;
     for peer in &mut cfg.peers {
         let matches_pk = peer
@@ -3884,15 +3901,81 @@ pub(crate) fn update_mesh_peer_addr_by_pubkey(
             .as_deref()
             .map(|k| k.trim().to_ascii_lowercase() == target_pk)
             .unwrap_or(false);
-        if matches_pk && peer.addr.trim() != new_addr_str {
-            peer.addr = new_addr_str.clone();
-            changed = true;
+        if matches_pk {
+            matched_pk = true;
+            if peer.addr.trim() != new_addr_str {
+                peer.addr = new_addr_str.clone();
+                changed = true;
+            }
+            if peer.label.trim().is_empty()
+                && let Some(ref lbl) = label_clean
+            {
+                peer.label = lbl.clone();
+                changed = true;
+            }
         }
     }
-    if changed {
-        let _ = save_mesh_config_file(data_dir, &cfg);
+    if matched_pk {
+        if changed {
+            let _ = save_mesh_config_file(data_dir, &cfg);
+        }
+        return changed;
     }
-    changed
+
+    // 2. Only adopt legacy entries or auto-insert if pubkey is trusted.
+    let is_trusted = cfg
+        .trusted_pubkeys
+        .iter()
+        .any(|k| k.trim().to_ascii_lowercase() == target_pk);
+    if !is_trusted {
+        return false;
+    }
+
+    // Adopt a legacy pubkey-less entry matching by IP or device label.
+    for peer in &mut cfg.peers {
+        let missing_pk = peer
+            .pubkey_hex
+            .as_deref()
+            .map(|k| k.trim().is_empty())
+            .unwrap_or(true);
+        if !missing_pk {
+            continue;
+        }
+        let ip_match = peer
+            .addr
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.ip() == new_ip)
+            .unwrap_or(false);
+        let label_match = label_clean
+            .as_deref()
+            .map(|l| peer.label.trim().eq_ignore_ascii_case(l))
+            .unwrap_or(false);
+        if ip_match || label_match {
+            peer.pubkey_hex = Some(target_pk);
+            if peer.addr.trim() != new_addr_str {
+                peer.addr = new_addr_str;
+            }
+            let _ = save_mesh_config_file(data_dir, &cfg);
+            return true;
+        }
+    }
+
+    // 3. Auto-insert trusted peer so manual pairing/IP entry is never needed.
+    let short_pk = if target_pk.len() >= 8 {
+        &target_pk[..8]
+    } else {
+        &target_pk
+    };
+    cfg.peers.push(MeshPeerDto {
+        id: format!("peer-{short_pk}"),
+        label: label_clean.unwrap_or_else(|| format!("kronis-{short_pk}")),
+        addr: new_addr_str,
+        added_at_ms: now_ms(),
+        pubkey_hex: Some(target_pk),
+    });
+    let _ = save_mesh_config_file(data_dir, &cfg);
+    true
 }
 
 fn backfill_mesh_peer_pubkey(data_dir: &Path, addr: &str, pubkey_hex: &str) -> bool {
@@ -4311,6 +4394,51 @@ mod tests {
             peer_pk,
             "192.168.1.42:11204".parse().unwrap()
         ));
+
+        // Legacy peer with pubkey_hex=None gets adopted when trusted pubkey connects from same IP.
+        let nix_pk = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let phone_pk = "ffeeddccbbaa00998877665544332211ffeeddccbbaa00998877665544332211";
+        let mut cfg2 = crate::theme::MeshConfigDto::default();
+        cfg2.trusted_pubkeys.push(nix_pk.to_string());
+        cfg2.trusted_pubkeys.push(phone_pk.to_string());
+        cfg2.peers.push(MeshPeerDto {
+            id: "peer-nix".to_string(),
+            label: "nix-laptop".to_string(),
+            addr: "192.168.1.128:11204".to_string(),
+            added_at_ms: 1,
+            pubkey_hex: None,
+        });
+        save_mesh_config_file(&dir, &cfg2).unwrap();
+
+        assert!(upsert_trusted_mesh_peer(
+            &dir,
+            nix_pk,
+            "192.168.1.128:11204".parse().unwrap(),
+            Some("nixos")
+        ));
+        // Second trusted peer not listed in peers yet is auto-inserted without manual pairing.
+        assert!(upsert_trusted_mesh_peer(
+            &dir,
+            phone_pk,
+            "192.168.1.3:11204".parse().unwrap(),
+            Some("nothing-a059")
+        ));
+        // Untrusted pubkey is never auto-inserted.
+        assert!(!upsert_trusted_mesh_peer(
+            &dir,
+            "9999999999999999999999999999999999999999999999999999999999999999",
+            "192.168.1.99:11204".parse().unwrap(),
+            Some("stranger")
+        ));
+
+        let final_cfg = load_mesh_config_file(&dir);
+        assert_eq!(final_cfg.peers.len(), 2);
+        assert_eq!(
+            final_cfg.peers[0].pubkey_hex.as_deref(),
+            Some(nix_pk)
+        );
+        assert_eq!(final_cfg.peers[1].addr, "192.168.1.3:11204");
+        assert_eq!(final_cfg.peers[1].label, "nothing-a059");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
