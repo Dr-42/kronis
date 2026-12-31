@@ -33,12 +33,20 @@ pub enum SyncMsg {
         space: String,
         since_db_version: i64,
         peer_pubkey: String,
+        #[serde(default)]
+        local_node_count: Option<usize>,
+        #[serde(default)]
+        needs_full_repair: bool,
     },
     SyncPush {
         space: String,
         since_db_version: i64,
         peer_pubkey: String,
         changes: Vec<CrrChange>,
+        #[serde(default)]
+        local_node_count: Option<usize>,
+        #[serde(default)]
+        needs_full_repair: bool,
     },
     SyncChanges {
         changes: Vec<CrrChange>,
@@ -248,31 +256,50 @@ pub async fn handle_sync_connection(
 
     // Step 3: Receive SyncRequest / SyncPush and enforce Space authorization.
     let req = read_frame(&mut stream).await?;
-    let (space_id, since_db_version, peer_pubkey, incoming_changes) = match req {
-        SyncMsg::SyncRequest {
-            space,
-            since_db_version,
-            peer_pubkey,
-        } => (space, since_db_version, peer_pubkey, None),
-        SyncMsg::SyncPush {
-            space,
-            since_db_version,
-            peer_pubkey,
-            changes,
-        } => (space, since_db_version, peer_pubkey, Some(changes)),
-        _ => {
-            let _ = write_frame(
-                &mut stream,
-                &SyncMsg::Error {
-                    message: "expected SyncRequest or SyncPush".to_string(),
-                },
-            )
-            .await;
-            return Err(SyncError::Protocol(
-                "expected SyncRequest or SyncPush".into(),
-            ));
-        }
-    };
+    let (space_id, since_db_version, peer_pubkey, incoming_changes, peer_node_count, peer_needs_repair) =
+        match req {
+            SyncMsg::SyncRequest {
+                space,
+                since_db_version,
+                peer_pubkey,
+                local_node_count,
+                needs_full_repair,
+            } => (
+                space,
+                since_db_version,
+                peer_pubkey,
+                None,
+                local_node_count,
+                needs_full_repair,
+            ),
+            SyncMsg::SyncPush {
+                space,
+                since_db_version,
+                peer_pubkey,
+                changes,
+                local_node_count,
+                needs_full_repair,
+            } => (
+                space,
+                since_db_version,
+                peer_pubkey,
+                Some(changes),
+                local_node_count,
+                needs_full_repair,
+            ),
+            _ => {
+                let _ = write_frame(
+                    &mut stream,
+                    &SyncMsg::Error {
+                        message: "expected SyncRequest or SyncPush".to_string(),
+                    },
+                )
+                .await;
+                return Err(SyncError::Protocol(
+                    "expected SyncRequest or SyncPush".into(),
+                ));
+            }
+        };
 
     if peer_pubkey != authed_peer_pubkey {
         let _ = write_frame(
@@ -349,7 +376,12 @@ pub async fn handle_sync_connection(
             _ => 0,
         };
         let cur_ver = db.db_version().unwrap_or(0);
-        let effective_since = if since_db_version > cur_ver {
+        let server_node_count = db.count_active_nodes(&space_id).unwrap_or(0);
+        let peer_looks_wiped = peer_needs_repair
+            || peer_node_count
+                .map(|cnt| server_node_count > 50 && cnt.saturating_mul(2) < server_node_count)
+                .unwrap_or(false);
+        let effective_since = if peer_looks_wiped || since_db_version > cur_ver {
             0
         } else {
             since_db_version
@@ -498,6 +530,8 @@ pub async fn pull_from_peer(
             space: space.to_string(),
             since_db_version,
             peer_pubkey: my_pubkey,
+            local_node_count: db.count_active_nodes(space).ok(),
+            needs_full_repair: db.has_partial_ghost_nodes(space).unwrap_or(false),
         },
     )
     .await?;
@@ -512,6 +546,8 @@ async fn send_push_over_network(
     signing_key: &SigningKey,
     local_changes: Vec<CrrChange>,
     expected_peer_pubkey: Option<&str>,
+    local_node_count: Option<usize>,
+    needs_full_repair: bool,
 ) -> Result<(String, Vec<CrrChange>, i64)> {
     let mut stream = TcpStream::connect(addr).await?;
     let peer_pubkey = client_authenticate(&mut stream, signing_key, expected_peer_pubkey).await?;
@@ -524,6 +560,8 @@ async fn send_push_over_network(
             since_db_version,
             peer_pubkey: my_pubkey,
             changes: local_changes,
+            local_node_count,
+            needs_full_repair,
         },
     )
     .await?;
@@ -548,6 +586,8 @@ pub async fn sync_bidirectional(
     expected_peer_pubkey: Option<&str>,
 ) -> Result<SyncPullResult> {
     let local_changes = db.extract_crr_changes(0)?;
+    let local_node_count = db.count_active_nodes(space).ok();
+    let needs_full_repair = db.has_partial_ghost_nodes(space).unwrap_or(false);
     let (peer_pubkey, changes, max_db_version) = send_push_over_network(
         addr,
         space,
@@ -555,6 +595,8 @@ pub async fn sync_bidirectional(
         signing_key,
         local_changes,
         expected_peer_pubkey,
+        local_node_count,
+        needs_full_repair,
     )
     .await?;
 
@@ -604,10 +646,12 @@ pub async fn sync_bidirectional_delta_shared(
     db: &Arc<Mutex<KronisDb>>,
     expected_peer_pubkey: Option<&str>,
 ) -> Result<(SyncPullResult, i64)> {
-    let (local_changes, local_ver_before) = {
+    let (local_changes, local_ver_before, local_node_count, needs_full_repair) = {
         let guard = db.lock().await;
         let cur_ver = guard.db_version().unwrap_or(0);
-        let effective_local_since = if since_local_db_version > cur_ver {
+        let node_count = guard.count_active_nodes(space).ok();
+        let has_ghosts = guard.has_partial_ghost_nodes(space).unwrap_or(false);
+        let effective_local_since = if has_ghosts || since_local_db_version > cur_ver {
             0
         } else {
             since_local_db_version
@@ -617,15 +661,22 @@ pub async fn sync_bidirectional_delta_shared(
         } else {
             Vec::new()
         };
-        (changes, cur_ver)
+        (changes, cur_ver, node_count, has_ghosts)
+    };
+    let effective_remote_since = if needs_full_repair {
+        0
+    } else {
+        since_remote_db_version
     };
     let (peer_pubkey, changes, max_db_version) = send_push_over_network(
         addr,
         space,
-        since_remote_db_version,
+        effective_remote_since,
         signing_key,
         local_changes,
         expected_peer_pubkey,
+        local_node_count,
+        needs_full_repair,
     )
     .await?;
 
@@ -851,6 +902,108 @@ mod tests {
         .await
         .expect("delta sync 2 idle");
         assert_eq!(delta_res2.applied_changes, 0);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wiped_peer_with_stale_cursor_and_ghost_row_auto_heals_full_history() {
+        let owner_key = generate_signing_key();
+        let phone_key = generate_signing_key();
+        let owner_pk = pubkey_hex(&owner_key.verifying_key());
+        let phone_pk = pubkey_hex(&phone_key.verifying_key());
+
+        let db_server = KronisDb::open_in_memory().expect("open server");
+        if !db_server.is_crsqlite_loaded() {
+            panic!("expected crsqlite loaded");
+        }
+        // Populate 60 historical nodes on the healthy desktop peer (>50 threshold).
+        for i in 0..60 {
+            db_server
+                .upsert_node(&Node {
+                    id: format!("hist-{i:03}"),
+                    kind: "TimeBlock".to_string(),
+                    space: "private".to_string(),
+                    owner: "dr42".to_string(),
+                    created_at: 1_000 + i,
+                    updated_at: 1_000 + i,
+                    deleted: false,
+                    payload: json!({ "activity_type": "coding", "idx": i }),
+                })
+                .expect("seed server");
+        }
+        let server_ver = db_server.db_version().expect("server ver");
+
+        let state = SyncServerState::new(Arc::new(owner_key.clone()), Arc::new(Mutex::new(db_server)));
+        let cap = SpaceCapability::issue(
+            "private",
+            &owner_key,
+            &phone_pk,
+            CapabilityRole::ReadWrite,
+            9_000,
+            None,
+        );
+        state
+            .register_space(
+                Space {
+                    id: "private".to_string(),
+                    name: "Private".to_string(),
+                    kind: SpaceKind::Private,
+                    owner_user_hash: "dr42".to_string(),
+                    owner_pubkey_hex: owner_pk.clone(),
+                    member_pubkeys: vec![],
+                },
+                vec![cap],
+                None,
+            )
+            .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = serve_sync(listener, state).await;
+        });
+
+        // Simulate a wiped phone DB that ONLY received a partial column update (ghost row)
+        // and still holds a stale high `since_remote` cursor right below server_ver.
+        let db_phone = KronisDb::open_in_memory().expect("open phone");
+        db_phone
+            .conn()
+            .execute(
+                "INSERT INTO nodes (id, kind, space, owner, created_at, updated_at, deleted, payload)
+                 VALUES ('hist-059', '', 'private', '', 0, 9999, 0, '{\"partial\":true}')",
+                [],
+            )
+            .expect("insert ghost");
+        assert!(db_phone.has_partial_ghost_nodes("private").unwrap());
+        let db_phone_shared = Arc::new(Mutex::new(db_phone));
+
+        let (res, _) = sync_bidirectional_delta_shared(
+            addr,
+            "private",
+            server_ver, // stale cursor claiming phone is already up to date!
+            server_ver,
+            &phone_key,
+            &db_phone_shared,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("self-healing sync");
+        assert!(res.applied_changes > 0);
+
+        let guard = db_phone_shared.lock().await;
+        assert!(
+            !guard.has_partial_ghost_nodes("private").unwrap(),
+            "ghost row must be repaired by full resync"
+        );
+        assert_eq!(
+            guard.count_active_nodes("private").unwrap(),
+            60,
+            "all 60 historical nodes must be restored"
+        );
+        let repaired = guard.get_node("hist-059").unwrap().expect("hist-059");
+        assert_eq!(repaired.kind, "TimeBlock");
+        assert_eq!(repaired.owner, "dr42");
 
         server_handle.abort();
     }

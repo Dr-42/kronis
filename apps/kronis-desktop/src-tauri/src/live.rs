@@ -932,11 +932,18 @@ impl LiveRuntime {
                 continue;
             }
             let (since_local, since_remote) = {
-                let cursors = self.sync_cursors.lock().await;
-                cursors
-                    .get(&format!("{trimmed}::{space}"))
-                    .copied()
-                    .unwrap_or((0, 0))
+                let db = self.db.lock().await;
+                let has_ghosts = db.has_partial_ghost_nodes(&space).unwrap_or(false);
+                drop(db);
+                if has_ghosts {
+                    (0, 0)
+                } else {
+                    let cursors = self.sync_cursors.lock().await;
+                    cursors
+                        .get(&format!("{trimmed}::{space}"))
+                        .copied()
+                        .unwrap_or((0, 0))
+                }
             };
             let res = tokio::time::timeout(
                 Duration::from_secs(3),

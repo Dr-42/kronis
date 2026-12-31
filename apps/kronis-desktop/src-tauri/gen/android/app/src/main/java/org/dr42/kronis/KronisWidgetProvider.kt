@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -326,70 +325,66 @@ class KronisWidgetProvider : AppWidgetProvider() {
 
         private fun readOfflineSqliteFallback(context: Context): WidgetState {
             val nowMs = System.currentTimeMillis()
-            val candidates = listOf(
-                File(context.applicationInfo.dataDir, "kronis.db"),
-                File(context.filesDir, "kronis.db")
-            )
-            val dbFile = candidates.firstOrNull { it.exists() }
             var activeBlock: ActiveBlockState? = null
             var pendingAlert: PendingAlertState? = null
             val windowStart = defaultMidnightMs(nowMs)
             val windowEnd = windowStart + 86_400_000L
-            val weekStart = windowStart - 6L * 86_400_000L
             val arcSegments = mutableListOf<ArcSeg>()
-            val weekBlocks = mutableListOf<Triple<String, Long, Long?>>()
+            var dailySteps = 0L
+            var dailyKcal = 0.0
+            var hrBpm: Double? = null
+            var staticZone = ""
+            var sunriseFrac = (6.25 / 24.0).toFloat()
+            var sunsetFrac = (17.75 / 24.0).toFloat()
 
-            if (dbFile != null) {
-                var db: SQLiteDatabase? = null
+            // Never open the live Rust/cr-sqlite WAL kronis.db via Android's /system/lib64/libsqlite.so;
+            // concurrent access across two SQLite libraries caused SIGBUS crashes and DB resets.
+            // Read the atomic hub_hint.json snapshot written by the Rust daemon instead.
+            val hintFiles = listOf(
+                File(context.applicationInfo.dataDir, "hub_hint.json"),
+                File(context.filesDir, "hub_hint.json")
+            )
+            val hintFile = hintFiles.firstOrNull { it.exists() }
+            if (hintFile != null) {
                 try {
-                    db = SQLiteDatabase.openDatabase(
-                        dbFile.absolutePath,
-                        null,
-                        SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
-                    )
-                    db.rawQuery(
-                        "SELECT payload FROM nodes WHERE kind='TimeBlock' AND space='private' AND deleted=0 AND json_extract(payload, '$.end_ms') IS NULL ORDER BY CAST(json_extract(payload, '$.start_ms') AS INTEGER) DESC LIMIT 1",
-                        null
-                    ).use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val payload = JSONObject(cursor.getString(0))
-                            val act = payload.optString("activity_type", "Active")
-                            activeBlock = ActiveBlockState(
-                                title = formatActivityTitle(act),
-                                activityType = act,
-                                colorHex = colorForActivity(act),
-                                startMs = payload.optLong("start_ms", nowMs),
-                                source = payload.optString("source", "sqlite")
-                            )
-                        }
+                    val h = JSONObject(hintFile.readText())
+                    val title = h.optString("active_title", "").ifBlank { null }
+                    val startMs = h.optLong("active_start_ms", 0L)
+                    if (title != null && startMs > 0L) {
+                        activeBlock = ActiveBlockState(
+                            title = title,
+                            activityType = title,
+                            colorHex = h.optString("active_color", "#6C63FF"),
+                            startMs = startMs,
+                            source = "cache"
+                        )
                     }
-                    db.rawQuery(
-                        "SELECT payload FROM nodes WHERE kind='TimeBlock' AND space='private' AND deleted=0 AND CAST(json_extract(payload, '$.start_ms') AS INTEGER) < ? AND (json_extract(payload, '$.end_ms') IS NULL OR CAST(json_extract(payload, '$.end_ms') AS INTEGER) > ?) ORDER BY CAST(json_extract(payload, '$.start_ms') AS INTEGER) ASC",
-                        arrayOf(windowEnd.toString(), weekStart.toString())
-                    ).use { cursor ->
-                        while (cursor.moveToNext()) {
-                            val payload = JSONObject(cursor.getString(0))
-                            val act = payload.optString("activity_type", "coding")
-                            val s = payload.optLong("start_ms", 0L)
-                            val e = if (payload.isNull("end_ms")) null else payload.optLong("end_ms")
-                            weekBlocks.add(Triple(act, s, e))
-                            if ((e == null || e > windowStart) && s < windowEnd) {
-                                arcSegments.add(ArcSeg(colorForActivity(act), s, e))
-                            }
+                    dailySteps = h.optLong("daily_steps", 0L)
+                    dailyKcal = h.optDouble("daily_kcal", 0.0)
+                    if (!h.isNull("latest_hr_bpm")) {
+                        hrBpm = h.optDouble("latest_hr_bpm")
+                    }
+                    if (!h.isNull("static_zone")) {
+                        staticZone = h.optString("static_zone", "")
+                    }
+                    sunriseFrac = h.optDouble("sunrise_frac", 6.25 / 24.0).toFloat()
+                    sunsetFrac = h.optDouble("sunset_frac", 17.75 / 24.0).toFloat()
+                    val arr = h.optJSONArray("arc_summary")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val sp = arr.optJSONObject(i) ?: continue
+                            if (sp.optBoolean("past", false)) continue
+                            val s = windowStart + (sp.optDouble("s", 0.0) * 86_400_000.0).toLong()
+                            val e = if (sp.optBoolean("active", false)) null else windowStart + (sp.optDouble("e", 0.0) * 86_400_000.0).toLong()
+                            arcSegments.add(ArcSeg(sp.optString("c", "#6C63FF"), s, e))
                         }
                     }
                 } catch (_: Throwable) {
-                    // Leave null fallback cleanly if DB cannot be opened while cold.
-                } finally {
-                    try {
-                        db?.close()
-                    } catch (_: Throwable) {
-                    }
                 }
             }
 
-            val dayBars = buildFallbackDayBars(weekStart, nowMs, weekBlocks)
-            val slices = buildFallbackBreakdown(weekStart, nowMs, weekBlocks)
+            val dayBars = emptyList<DayBar>()
+            val slices = emptyList<GraphSlice>()
 
             val alertFiles = listOf(
                 File(context.applicationInfo.dataDir, "pending_alert.json"),
@@ -416,20 +411,20 @@ class KronisWidgetProvider : AppWidgetProvider() {
                 nowMs = nowMs,
                 zone = "offline",
                 priorityDevice = "",
-                hrBpm = null,
+                hrBpm = hrBpm,
                 activeBlock = activeBlock,
                 pendingAlert = pendingAlert,
                 chips = DEFAULT_CHIPS,
                 windowStartMs = windowStart,
                 windowEndMs = windowEnd,
-                sunriseFrac = (6.25 / 24.0).toFloat(),
-                sunsetFrac = (17.75 / 24.0).toFloat(),
+                sunriseFrac = sunriseFrac,
+                sunsetFrac = sunsetFrac,
                 arcSegments = arcSegments,
                 dayBars = dayBars,
                 graphBreakdown = slices,
-                dailySteps = 0L,
-                dailyKcal = 0.0,
-                staticZone = ""
+                dailySteps = dailySteps,
+                dailyKcal = dailyKcal,
+                staticZone = staticZone
             )
         }
 

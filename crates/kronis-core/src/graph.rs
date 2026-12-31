@@ -262,6 +262,32 @@ impl KronisDb {
         Ok(changed > 0)
     }
 
+    /// Returns true if any non-deleted node is missing required metadata (`kind` or `owner`),
+    /// which indicates a partial CRDT column replay onto a reset or truncated database.
+    pub fn has_partial_ghost_nodes(&self, space: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM nodes
+                WHERE space = ?1 AND deleted = 0
+                  AND (trim(kind) = '' OR trim(owner) = '')
+                LIMIT 1
+            )",
+            params![space],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Returns the number of non-deleted nodes in `space`.
+    pub fn count_active_nodes(&self, space: &str) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE space = ?1 AND deleted = 0",
+            params![space],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Finds the canonical `inference_review` MicroLabel for `inf_id` if already persisted.
     pub fn find_inference_verdict(&self, space: &str, inf_id: &str) -> Result<Option<Node>> {
         let canonical_id = format!("ml:inf:{inf_id}");
@@ -781,5 +807,17 @@ mod tests {
 
         let synced = db_b.get_node(&id).expect("get on B").expect("node synced");
         assert_eq!(synced.payload["title"], "Follicular neoplasm");
+        assert!(!db_b.has_partial_ghost_nodes("private").expect("ghost check"));
+        assert_eq!(db_b.count_active_nodes("private").expect("count"), 1);
+
+        // Partial column replay (missing kind/owner) must be detected as a ghost row.
+        db_b.conn()
+            .execute(
+                "INSERT INTO nodes (id, kind, space, owner, created_at, updated_at, deleted, payload)
+                 VALUES ('ghost-1', '', 'private', '', 0, 1234, 0, '{}')",
+                [],
+            )
+            .expect("insert ghost");
+        assert!(db_b.has_partial_ghost_nodes("private").expect("ghost detected"));
     }
 }
